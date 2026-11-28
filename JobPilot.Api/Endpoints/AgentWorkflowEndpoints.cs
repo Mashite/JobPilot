@@ -1,6 +1,7 @@
 using System.Data.Common;
 using JobPilot.Api.Models.Agent;
 using JobPilot.Api.Services.Agent;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 
@@ -13,6 +14,7 @@ internal static class AgentWorkflowEndpoints
         var group = endpoints.MapGroup("/api/agent/workflows/{id:guid}")
             .AddEndpointFilter(ProfileEndpoints.RequireLocalProfileWriter)
             .AddEndpointFilter(HandleStorageError);
+        group.MapPost("/career-turns/{operation:guid}", RunCareerTurnAsync);
         group.MapPost("", async (Guid id, AgentRequest request, AgentWorkflowService workflows, CancellationToken token) =>
         {
             if (id == Guid.Empty || string.IsNullOrWhiteSpace(request.Message) || request.Message.Length > 8_000 ||
@@ -51,6 +53,23 @@ internal static class AgentWorkflowEndpoints
             return await workflows.SaveManualVersionAsync(id, operation, request, token) is { } result
                 ? Results.Ok(result) : Results.Conflict("A resume action is already running or this request was reused.");
         });
+    }
+
+    private static async Task<IResult> RunCareerTurnAsync(Guid id, Guid operation, CareerAgentRequest request,
+        [FromServices] CareerAgentService career, IConfiguration configuration, CancellationToken token)
+    {
+        if (!configuration.GetValue<bool>("CareerAgent:Enabled"))
+            return Results.NotFound("The Career Agent is disabled in the API configuration.");
+        if (id == Guid.Empty || operation == Guid.Empty || id == operation || string.IsNullOrWhiteSpace(request.Message) ||
+            request.Message.Length > 8_000 || request.JobDescription?.Length > 80_000 ||
+            !JobPilotEndpoints.IsResumeFormatValid(request.ResumeFormat) ||
+            request.History is { } history && (history.Length > 8 ||
+                history.Any(turn => turn is null || turn.Role is not ("user" or "assistant") || string.IsNullOrWhiteSpace(turn.Text) ||
+                    turn.Text.Length > 4_000)))
+            return Results.BadRequest("Supply a current message and conversation context within the input limits.");
+        request = request with { Message = request.Message.Trim(), JobDescription = request.JobDescription?.Trim() };
+        var result = await career.RunAsync(id, operation, request, token);
+        return result is null ? Results.Conflict("The conversation is busy or the operation conflicts with its saved context.") : Results.Ok(result);
     }
 
     private static async ValueTask<object?> HandleStorageError(EndpointFilterInvocationContext context, EndpointFilterDelegate next)

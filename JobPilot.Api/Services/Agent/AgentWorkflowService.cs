@@ -42,7 +42,8 @@ internal sealed partial class AgentWorkflowService(JobPilotDbContext database, C
     });
 
     public Task<AgentWorkflowRecord?> FindAsync(Guid id, CancellationToken cancellationToken) =>
-        database.AgentWorkflows.AsNoTracking().SingleOrDefaultAsync(row => row.Id == id, cancellationToken);
+        database.AgentWorkflows.AsNoTracking().SingleOrDefaultAsync(row => row.Id == id &&
+            row.Stage != CareerAgentService.ReceiptStage && row.Stage != CareerAgentService.AssessmentStage, cancellationToken);
 
     public async Task<AgentWorkflowView?> RunAsync(Guid id, string message, string listing, CancellationToken cancellationToken,
         string? resumeFormat = null, bool includeContact = true)

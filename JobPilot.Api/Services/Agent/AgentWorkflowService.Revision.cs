@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using JobPilot.Api.Data;
 using JobPilot.Api.Data.Entities;
 using JobPilot.Api.Endpoints;
 using JobPilot.Api.Models.Resume;
@@ -184,6 +185,16 @@ internal sealed partial class AgentWorkflowService
         string hash, GeneratedResume resume, int? applicationId, string summary, CancellationToken token)
     {
         await using var transaction = database.Database.IsRelational() ? await database.Database.BeginTransactionAsync(token) : null;
+        var row = await StageVersionAsync(database, root, current, id, hash, resume, applicationId, summary, token);
+        await database.SaveChangesAsync(token);
+        if (transaction is not null)
+            await transaction.CommitAsync(token);
+        return row;
+    }
+
+    internal static async Task<AgentWorkflowRecord> StageVersionAsync(JobPilotDbContext database, AgentWorkflowRecord root,
+        AgentWorkflowRecord current, Guid id, string hash, GeneratedResume resume, int? applicationId, string summary, CancellationToken token)
+    {
         var employer = root.Employer;
         if (applicationId is int jobId)
         {
@@ -199,9 +210,6 @@ internal sealed partial class AgentWorkflowService
             Stage = "completed", State = "completed", Reply = summary, ResumeJson = JsonSerializer.Serialize(resume, Json)
         };
         database.AgentWorkflows.Add(row);
-        await database.SaveChangesAsync(token);
-        if (transaction is not null)
-            await transaction.CommitAsync(token);
         return row;
     }
 
@@ -214,7 +222,7 @@ internal sealed partial class AgentWorkflowService
         version == 1 ? root : await database.AgentWorkflows.AsNoTracking().SingleOrDefaultAsync(row =>
             row.ConversationId == root.Id && row.ResumeVersion == version, token);
 
-    private static bool SameContent(GeneratedResume first, GeneratedResume second)
+    internal static bool SameContent(GeneratedResume first, GeneratedResume second)
     {
         static string Content(GeneratedResume value)
         {

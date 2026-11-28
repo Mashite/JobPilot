@@ -13,7 +13,15 @@ public sealed record AgentToolResult(
     [property: JsonRequired] string ToolName,
     [property: JsonRequired] JsonElement Result);
 
-public sealed record ChatMessage(string Role, string Content, List<AgentToolResult> Tools, AgentWorkflowView? Workflow = null);
+public sealed record ChatMessage(string Role, string Content, List<AgentToolResult> Tools, AgentWorkflowView? Workflow = null,
+    CareerAssessmentView? Assessment = null);
+public sealed record CareerAssessmentView(string RoleTitle, string Overview, IReadOnlyList<CareerQualificationView> Qualifications);
+public sealed record CareerQualificationView(string Requirement, string Importance, string Group, string Status, string Explanation);
+internal sealed record CareerChatContext(string Role, string Text);
+internal sealed record CareerChatRequest(string Message, string? JobDescription, string? ResumeFormat, bool IncludeContact,
+    CareerChatContext[] History);
+internal sealed record CareerChatResult(Guid Id, Guid ConversationId, string? Message, string? Error, bool CanRetry,
+    AgentResumeSummary? Resume, CareerAssessmentView? Assessment, byte[]? Document);
 
 public sealed record AgentWorkflowView(Guid Id, string Stage, string State, string? Error, string? Message, bool CanRetry,
     AgentAnalysisSummary? Analysis, AgentResumeSummary? Resume)
@@ -40,6 +48,7 @@ public sealed record AgentWorkflowView(Guid Id, string Stage, string State, stri
         "saving_resume" => "Saving resume draft",
         "revising_resume" => "Updating resume",
         "final_response" => "Preparing the response",
+        "career_agent" => "Working on your request",
         "completed" => "Completed",
         _ => "Waiting for the AI provider"
     };

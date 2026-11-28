@@ -145,6 +145,7 @@ internal sealed class OpenAiModelProvider(
                 var elapsed = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 var isTokenRetry = tokenRetry || request.SemanticBatch?.Retry > 0;
                 usageMetrics?.Record(inputTokens, outputTokens, elapsed, reasoningTokens, isTokenRetry);
+                AiTurnMetrics.Record(inputTokens, outputTokens, tokenRetry || attempt > 1);
                 var tool = request.Operation switch
                 {
                     AiOperation.JobAnalysis or AiOperation.SemanticMatching => "analyze_job",
