@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -15,6 +16,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 
 namespace JobPilot.Tests;
 
@@ -161,16 +163,18 @@ public sealed class CareerAgentTests
     }
 
     [Fact]
-    public async Task CareerEndpointIsOptInAndRequiresExistingLoopbackGuard()
+    public async Task WebUsesApiSelectedModeAndCareerEndpointRequiresExistingLoopbackGuard()
     {
         await using var disabled = await CareerTestApp.StartAsync(Profile("Teacher", "Mentored students.", false), enabled: false);
         var path = $"api/agent/workflows/{Guid.NewGuid():D}/career-turns/{Guid.NewGuid():D}";
         var input = new CareerAgentRequest("Hello", null, null, false, []);
+        Assert.False(await AgentWorkflowClient.GetCareerAgentModeAsync(disabled.Client, CancellationToken.None));
         using var unavailable = await disabled.Client.PostAsJsonAsync(path, input);
         Assert.Equal(HttpStatusCode.NotFound, unavailable.StatusCode);
         Assert.Equal(0, disabled.Provider.Calls);
 
         await using var enabled = await CareerTestApp.StartAsync(Profile("Teacher", "Mentored students.", false));
+        Assert.True(await AgentWorkflowClient.GetCareerAgentModeAsync(enabled.Client, CancellationToken.None));
         enabled.Client.DefaultRequestHeaders.Remove("X-JobPilot-Profile-Write");
         using var forbidden = await enabled.Client.PostAsJsonAsync(path, input);
         Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
@@ -185,6 +189,10 @@ public sealed class CareerAgentTests
         app.Provider.Next = request => Answer("Hello. How can I help?");
         Assert.NotNull((await app.Send(conversation, Guid.NewGuid(), new("Hello", null, null, false, []))).Message);
         Assert.Empty(app.Provider.Executed);
+        var trace = Assert.Single(app.Traces);
+        Assert.Equal("none", trace["RequestedTools"]);
+        Assert.Equal("none", trace["ToolSequence"]);
+        Assert.Equal(1, trace["ProviderCalls"]);
         app.Provider.Next = request =>
         {
             Assert.Contains(request.History.OfType<AiUserMessage>(), message => message.Text == "Hello");
@@ -201,6 +209,118 @@ public sealed class CareerAgentTests
         using var collision = await app.Client.PostAsJsonAsync($"api/agent/workflows/{conversation:D}/career-turns/{id:D}",
             new CareerAgentRequest("Different request", null, null, false, []));
         Assert.Equal(HttpStatusCode.Conflict, collision.StatusCode);
+    }
+
+    [Theory]
+    [InlineData("Teacher", "Built assessment plans for a mixed-age classroom.")]
+    [InlineData("Archivist", "Cataloged recordings and documented source condition.")]
+    public async Task FreshConversationReadsPersistedMasterCvWithoutJobContext(string profession, string fact)
+    {
+        const string prompt = "Read my Master CV and tell me about my strongest professional capabilities.";
+        await using var app = await CareerTestApp.StartAsync(Profile(profession, fact, true));
+        Assert.True(await AgentWorkflowClient.GetCareerAgentModeAsync(app.Client, CancellationToken.None));
+        app.Provider.Next = request =>
+        {
+            Assert.Contains("independently of chat", request.Instructions);
+            if (ToolResult(request, "read_master_cv") is not { } result)
+            {
+                Assert.DoesNotContain(fact, Assert.Single(request.History.OfType<AiUserMessage>()).Text);
+                return Calls(Call("read_master_cv", new { offset = 0 }));
+            }
+            Assert.Equal("available", result.GetProperty("status").GetString());
+            Assert.True(result.GetProperty("importedSectionsAvailable").GetBoolean());
+            Assert.Contains("Original imported context", result.GetRawText());
+            Assert.NotEmpty(FindEvidence(result, fact));
+            return Answer($"Your {profession} work is documented. {fact}");
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new(prompt, null, null, false, null));
+        Assert.Null(result.Error);
+        Assert.Null(result.Assessment);
+        Assert.Null(result.Resume);
+        Assert.Contains(fact, result.Message);
+        Assert.Equal(["read_master_cv"], app.Provider.Executed);
+        Assert.Equal(2, app.Provider.Calls);
+        var trace = Assert.Single(app.Traces);
+        Assert.Equal("CareerAgentService", trace["Implementation"]);
+        Assert.Equal("OpenAI", trace["Provider"]);
+        Assert.Equal("mock-model", trace["Model"]);
+        Assert.Contains("get_candidate_profile", Assert.IsType<string>(trace["AvailableTools"]));
+        Assert.Equal("read_master_cv", trace["RequestedTools"]);
+        Assert.Equal("read_master_cv:ok", trace["ToolSequence"]);
+        Assert.Equal("completed", trace["Outcome"]);
+        Assert.DoesNotContain(fact, string.Join(" ", trace.Values));
+        Assert.DoesNotContain(prompt, string.Join(" ", trace.Values));
+    }
+
+    [Theory]
+    [InlineData(false, "missing")]
+    [InlineData(true, "incomplete")]
+    public async Task CandidateToolsDistinguishMissingAndIncompleteProfiles(bool hasProfile, string status)
+    {
+        await using var app = await CareerTestApp.StartAsync(hasProfile ? new CandidateProfile
+        {
+            ProfessionalTitle = "Teacher",
+            ImportReviewSections = [new("Review", ["Unconfirmed source note"], true)]
+        } : null);
+        app.Provider.Next = request =>
+        {
+            if (ToolResult(request, "read_master_cv") is not { } result)
+                return Calls(Call("read_master_cv", new { offset = 0 }));
+            Assert.Equal(status, result.GetProperty("status").GetString());
+            if (hasProfile)
+                Assert.Contains("Unconfirmed source note", result.GetRawText());
+            return Answer(hasProfile ? "Please tell me more about your experience." : "Please import your Master CV.");
+        };
+        var reply = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("What are my strongest capabilities?", null, null, false, []));
+        Assert.Null(reply.Error);
+        Assert.Contains(hasProfile ? "experience" : "import", reply.Message);
+    }
+
+    [Fact]
+    public async Task CandidateStorageFailureReachesTheModelAndDoesNotReportAMissingCv()
+    {
+        await using var app = await CareerTestApp.StartAsync(null, failProfileRead: true);
+        app.Provider.Next = request =>
+        {
+            var result = request.History.OfType<AiToolResultMessage>().SingleOrDefault();
+            if (result is null)
+                return Calls(Call("get_candidate_profile", new { offset = 0 }));
+            Assert.False(result.Result.GetProperty("ok").GetBoolean());
+            Assert.Equal("candidate_retrieval_failed", result.Result.GetProperty("code").GetString());
+            return Answer("Please import your Master CV.");
+        };
+        var reply = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Read my Master CV.", null, null, false, []));
+        Assert.Contains("could not retrieve", reply.Error);
+        Assert.Null(reply.Message);
+        Assert.True(reply.CanRetry);
+        var trace = Assert.Single(app.Traces);
+        Assert.Equal("get_candidate_profile:candidate_retrieval_failed", trace["ToolSequence"]);
+        Assert.Equal("tool_failed", trace["Outcome"]);
+    }
+
+    [Fact]
+    public async Task NativeOpenAiRequestIncludesMasterCvToolsAndReplaysTheResult()
+    {
+        const string fact = "Mentored students on independent projects.";
+        using var handler = new CareerWireHandler();
+        using var provider = new OpenAiModelProvider(new HttpClient(handler), "test-key",
+            new OpenAiProviderSettings("gpt-6-luna", 4096, TimeSpan.FromSeconds(10)), NullLogger<OpenAiModelProvider>.Instance);
+        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", fact, true), wireProvider: provider);
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Read my Master CV.", null, null, false, []));
+        Assert.Null(result.Error);
+        Assert.Equal(2, handler.Requests.Count);
+        var initial = handler.Requests[0];
+        Assert.Equal("gpt-6-luna", initial.GetProperty("model").GetString());
+        Assert.Contains(initial.GetProperty("tools").EnumerateArray(), tool =>
+            tool.GetProperty("name").GetString() == "read_master_cv" && tool.GetProperty("type").GetString() == "function");
+        Assert.DoesNotContain(fact, initial.GetRawText());
+        var output = handler.Requests[1].GetProperty("input").EnumerateArray().Single(item =>
+            item.TryGetProperty("type", out var type) && type.GetString() == "function_call_output");
+        Assert.Equal("call_cv", output.GetProperty("call_id").GetString());
+        Assert.Contains(fact, output.GetProperty("output").GetString());
+        var trace = Assert.Single(app.Traces);
+        Assert.Equal(22, trace["InputTokens"]);
+        Assert.Equal(6, trace["OutputTokens"]);
     }
 
     [Theory]
@@ -305,25 +425,66 @@ public sealed class CareerAgentTests
         }
     }
 
-    private sealed class CareerTestApp(WebApplication app, SqliteConnection connection, HttpClient client, ScriptedProvider provider)
+    private sealed class CareerWireHandler : HttpMessageHandler
+    {
+        public List<JsonElement> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var input = await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken);
+            Requests.Add(input);
+            object response = Requests.Count == 1
+                ? new { type = "function_call", id = "fc_test", call_id = "call_cv", name = "read_master_cv",
+                    arguments = "{\"offset\":0}", status = "completed" }
+                : new { type = "message", id = "msg_test", role = "assistant", status = "completed",
+                    content = new[] { new { type = "output_text", text = "Your saved experience includes mentoring.", annotations = Array.Empty<object>() } } };
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = JsonContent.Create(new { id = "resp_test", @object = "response", status = "completed",
+                    output = new[] { response }, usage = new { input_tokens = 11, output_tokens = 3, total_tokens = 14 } })
+            };
+        }
+    }
+
+    private sealed class CareerTrace : ILoggerProvider, ILogger
+    {
+        public ConcurrentQueue<IReadOnlyDictionary<string, object?>> Entries { get; } = new();
+        public ILogger CreateLogger(string categoryName) => categoryName.EndsWith(nameof(CareerAgentService), StringComparison.Ordinal)
+            ? this : NullLogger.Instance;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (state is IEnumerable<KeyValuePair<string, object?>> properties)
+                Entries.Enqueue(properties.ToDictionary(item => item.Key, item => item.Value));
+        }
+        public void Dispose() { }
+    }
+
+    private sealed class CareerTestApp(WebApplication app, SqliteConnection connection, HttpClient client, ScriptedProvider provider, CareerTrace trace)
         : IAsyncDisposable
     {
         public HttpClient Client => client;
         public ScriptedProvider Provider => provider;
+        public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> Traces => trace.Entries;
 
-        public static async Task<CareerTestApp> StartAsync(CandidateProfile profile, bool enabled = true)
+        public static async Task<CareerTestApp> StartAsync(CandidateProfile? profile, bool enabled = true, bool failProfileRead = false,
+            IAiModelProvider? wireProvider = null)
         {
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
             var options = new DbContextOptionsBuilder<JobPilotDbContext>().UseSqlite(connection).Options;
             var provider = new ScriptedProvider();
+            var trace = new CareerTrace();
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
-            if (enabled)
-                builder.Configuration["CareerAgent:Enabled"] = "true";
+            if (!enabled)
+                builder.Configuration["CareerAgent:Enabled"] = "false";
+            builder.Configuration["CandidateProfile:Path"] = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "fixture.json");
             builder.Logging.ClearProviders();
+            builder.Logging.AddProvider(trace);
             builder.Services.AddScoped<JobPilotDbContext>(_ => new WorkflowDb(options));
-            builder.Services.AddSingleton<IAiModelProvider>(provider);
-            builder.Services.AddSingleton(new AiProviderSelection("OpenAI", "mock-model"));
+            builder.Services.AddSingleton(wireProvider ?? provider);
+            builder.Services.AddSingleton(new AiProviderSelection("OpenAI", wireProvider is null ? "mock-model" : "gpt-6-luna"));
             builder.Services.AddSingleton<AgentWorkflowGate>();
             builder.Services.AddSingleton<SkillNormalizer>();
             builder.Services.AddScoped<WordDocumentService>();
@@ -343,15 +504,20 @@ public sealed class CareerAgentTests
             {
                 var database = scope.ServiceProvider.GetRequiredService<JobPilotDbContext>();
                 await database.Database.EnsureCreatedAsync();
-                database.CareerProfiles.Add(new() { Id = 1, Version = "fixture", ProfileJson = JsonSerializer.Serialize(profile, Json) });
-                await database.SaveChangesAsync();
+                if (profile is not null)
+                {
+                    database.CareerProfiles.Add(new() { Id = 1, Version = "fixture", ProfileJson = JsonSerializer.Serialize(profile, Json) });
+                    await database.SaveChangesAsync();
+                }
+                if (failProfileRead)
+                    await database.Database.ExecuteSqlRawAsync("DROP TABLE CareerProfiles");
             }
             app.MapAgentWorkflows();
             app.Urls.Add("http://127.0.0.1:0");
             await app.StartAsync();
             var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
             client.DefaultRequestHeaders.Add("X-JobPilot-Profile-Write", "1");
-            return new(app, connection, client, provider);
+            return new(app, connection, client, provider, trace);
         }
 
         public async Task<CareerAgentResult> Send(Guid conversation, Guid operation, CareerAgentRequest input)

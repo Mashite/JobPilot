@@ -84,6 +84,7 @@ internal sealed class CareerAgentEvidence
                 roles.Length == 1 && entry.ExperienceScope != "personal_project" ? roles[0].index : null);
         }
         ProfileCount = items.Count;
+        HasVerifiedCareerContent = items.Any(item => item.Verified && item.Section != "Professional title");
         foreach (var section in profile.ImportReviewSections ?? [])
         {
             // Imported review text provides discovery context. Only the confirmed profile projection supports saved facts.
@@ -94,6 +95,7 @@ internal sealed class CareerAgentEvidence
     }
 
     public int ProfileCount { get; }
+    public bool HasVerifiedCareerContent { get; }
     public int Count => items.Count;
 
     public CareerEvidencePage Read(int offset, int limit, int end)
@@ -138,4 +140,7 @@ internal sealed class CareerAgentEvidence
         string.Join(" · ", values.Where(value => !string.IsNullOrWhiteSpace(value)));
 }
 
-internal sealed class CareerToolException(string message) : Exception(message);
+internal sealed class CareerToolException(string message, string? code = null) : Exception(message)
+{
+    public string? Code { get; } = code;
+}

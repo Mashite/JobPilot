@@ -11,6 +11,10 @@ internal static class AgentWorkflowEndpoints
 {
     public static void MapAgentWorkflows(this IEndpointRouteBuilder endpoints)
     {
+        endpoints.MapGet("/api/agent/assistant-mode", (IConfiguration configuration) =>
+            Results.Ok(new { careerAgentEnabled = IsCareerAgentEnabled(configuration) }))
+            .AddEndpointFilter(ProfileEndpoints.RequireLocalProfileWriter)
+            .AddEndpointFilter(HandleStorageError);
         var group = endpoints.MapGroup("/api/agent/workflows/{id:guid}")
             .AddEndpointFilter(ProfileEndpoints.RequireLocalProfileWriter)
             .AddEndpointFilter(HandleStorageError);
@@ -58,7 +62,7 @@ internal static class AgentWorkflowEndpoints
     private static async Task<IResult> RunCareerTurnAsync(Guid id, Guid operation, CareerAgentRequest request,
         [FromServices] CareerAgentService career, IConfiguration configuration, CancellationToken token)
     {
-        if (!configuration.GetValue<bool>("CareerAgent:Enabled"))
+        if (!IsCareerAgentEnabled(configuration))
             return Results.NotFound("The Career Agent is disabled in the API configuration.");
         if (id == Guid.Empty || operation == Guid.Empty || id == operation || string.IsNullOrWhiteSpace(request.Message) ||
             request.Message.Length > 8_000 || request.JobDescription?.Length > 80_000 ||
@@ -71,6 +75,9 @@ internal static class AgentWorkflowEndpoints
         var result = await career.RunAsync(id, operation, request, token);
         return result is null ? Results.Conflict("The conversation is busy or the operation conflicts with its saved context.") : Results.Ok(result);
     }
+
+    private static bool IsCareerAgentEnabled(IConfiguration configuration) =>
+        configuration.GetValue("CareerAgent:Enabled", true);
 
     private static async ValueTask<object?> HandleStorageError(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {

@@ -12,7 +12,6 @@
 @inject NavigationManager Navigation
 @inject ResumeWorkflow ResumeWorkflow
 @inject AgentConversationState Conversation
-@inject IConfiguration Configuration
 
 <PageTitle>JobPilot AI Assistant</PageTitle>
 
@@ -235,11 +234,31 @@
     private string resumeFormat = "concise";
     private bool includeContact = true;
     private Guid? loadedConversation;
-    private bool CareerAgentEnabled => Configuration.GetValue<bool>("CareerAgent:Enabled");
+    private bool? careerAgentEnabled;
+
+    private async Task<bool?> GetCareerAgentModeAsync()
+    {
+        if (careerAgentEnabled is not null)
+            return careerAgentEnabled;
+        try
+        {
+            using var client = HttpClientFactory.CreateClient("JobPilotApi");
+            careerAgentEnabled = await AgentWorkflowClient.GetCareerAgentModeAsync(client, pageLifetime.Token);
+            return careerAgentEnabled;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException)
+        {
+            if (!pageLifetime.IsCancellationRequested)
+                errorMessage = "JobPilot could not determine the Assistant mode. Check that the updated API is running and try again.";
+            return null;
+        }
+    }
 
     protected override async Task OnParametersSetAsync()
     {
         if (ConversationId is not Guid id || loadedConversation == id)
+            return;
+        if (await GetCareerAgentModeAsync() is not bool enabled)
             return;
         loadedConversation = id;
         Conversation.ActiveConversationId = id;
@@ -248,7 +267,7 @@
             using var client = HttpClientFactory.CreateClient("JobPilotApi");
             using var request = AgentWorkflowClient.Request(HttpMethod.Get, id, "/active-resume");
             using var response = await client.SendAsync(request, pageLifetime.Token);
-            if (CareerAgentEnabled && response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            if (enabled && response.StatusCode == System.Net.HttpStatusCode.NotFound)
                 return;
             await response.EnsureJobPilotSuccessAsync(pageLifetime.Token);
             var latest = await response.Content.ReadFromJsonAsync<AgentWorkflowView>(pageLifetime.Token) ?? throw new JsonException();
@@ -288,9 +307,22 @@
             return;
         }
 
+        if (careerAgentEnabled is null)
+        {
+            isSending = true;
+            try
+            {
+                if (await GetCareerAgentModeAsync() is null)
+                    return;
+            }
+            finally
+            {
+                isSending = false;
+            }
+        }
         var description = string.IsNullOrWhiteSpace(jobDescription) ? null : jobDescription.Trim();
         var input = new AgentChatRequest(message, description, resumeFormat, includeContact);
-        if (CareerAgentEnabled)
+        if (careerAgentEnabled == true)
         {
             // A fresh listing starts a new conversation. Questions without a listing retain the current context.
             var id = description is null ? Conversation.ActiveConversationId ?? Guid.NewGuid() : Guid.NewGuid();
@@ -378,7 +410,7 @@
     }
 
     private Task RetryWorkflow() => isSending ? Task.CompletedTask :
-        CareerAgentEnabled && Conversation.LastCareerTurn is { } career ? RunCareerTurn(career) :
+        careerAgentEnabled == true && Conversation.LastCareerTurn is { } career ? RunCareerTurn(career) :
         Conversation.LastResumeTurn is { } turn ? RunResumeTurn(turn) :
         lastWorkflow is { } workflow ? RunWorkflow(workflow) : Task.CompletedTask;
 
