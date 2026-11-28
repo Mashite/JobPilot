@@ -16,10 +16,12 @@ internal static class AgentWorkflowEndpoints
         group.MapPost("", async (Guid id, AgentRequest request, AgentWorkflowService workflows, CancellationToken token) =>
         {
             if (id == Guid.Empty || string.IsNullOrWhiteSpace(request.Message) || request.Message.Length > 8_000 ||
-                string.IsNullOrWhiteSpace(request.JobDescription) || request.JobDescription.Length > 80_000)
+                string.IsNullOrWhiteSpace(request.JobDescription) || request.JobDescription.Length > 80_000 ||
+                !JobPilotEndpoints.IsResumeFormatValid(request.ResumeFormat))
                 return Results.BadRequest("Supply a message and job listing within the input limits.");
 
-            var result = await workflows.RunAsync(id, request.Message.Trim(), request.JobDescription.Trim(), token);
+            var result = await workflows.RunAsync(id, request.Message.Trim(), request.JobDescription.Trim(), token,
+                request.ResumeFormat, request.IncludeContact);
             return result is null ? Results.Conflict("This workflow is already running or belongs to another request.") : Results.Ok(result);
         });
         group.MapGet("", async (Guid id, AgentWorkflowService workflows, CancellationToken token) =>
@@ -29,7 +31,26 @@ internal static class AgentWorkflowEndpoints
                 ? Results.Ok(analysis) : Results.NotFound());
         group.MapGet("/resume", async (Guid id, AgentWorkflowService workflows, CancellationToken token) =>
             await workflows.FindAsync(id, token) is { } row && AgentWorkflowService.ReadResume(row) is { } resume
-                ? Results.Ok(new { resume, row.JobDescription }) : Results.NotFound());
+                ? Results.Ok(new { resume, row.JobDescription, row.JobApplicationId,
+                    ConversationId = row.ConversationId ?? row.Id, ResumeId = row.Id }) : Results.NotFound());
+        group.MapGet("/active-resume", async (Guid id, AgentWorkflowService workflows, CancellationToken token) =>
+            await workflows.GetActiveResumeAsync(id, token) is { } current ? Results.Ok(current) : Results.NotFound());
+        group.MapPost("/turns/{operation:guid}", async (Guid id, Guid operation, AgentRequest request,
+            AgentWorkflowService workflows, CancellationToken token) =>
+        {
+            if (operation == Guid.Empty || operation == id || string.IsNullOrWhiteSpace(request.Message) || request.Message.Length > 8_000)
+                return Results.BadRequest("Supply a valid resume conversation message.");
+            return await workflows.FollowUpAsync(id, operation, request.Message.Trim(), token) is { } result
+                ? Results.Ok(result) : Results.Conflict("A resume action is already running or this request was reused.");
+        });
+        group.MapPost("/resume/versions/{operation:guid}", async (Guid id, Guid operation, ManualResumeVersion request,
+            AgentWorkflowService workflows, CancellationToken token) =>
+        {
+            if (operation == Guid.Empty || operation == id || string.IsNullOrWhiteSpace(request.Resume?.FullName))
+                return Results.BadRequest("Resume full name is required.");
+            return await workflows.SaveManualVersionAsync(id, operation, request, token) is { } result
+                ? Results.Ok(result) : Results.Conflict("A resume action is already running or this request was reused.");
+        });
     }
 
     private static async ValueTask<object?> HandleStorageError(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
@@ -39,11 +60,15 @@ internal static class AgentWorkflowEndpoints
         {
             return await next(context);
         }
+        catch (DbUpdateException ex) when (ex.InnerException is SqlException { Number: 2601 or 2627 })
+        {
+            return Results.Conflict("A newer version was saved. Reopen the conversation and retry.");
+        }
         catch (Exception ex) when (ex is DbException or DbUpdateException)
         {
             return Results.Problem(statusCode: StatusCodes.Status503ServiceUnavailable, title: "Agent workflow storage is unavailable.",
                 detail: ex is SqlException { Number: 208 } or DbUpdateException { InnerException: SqlException { Number: 208 } }
-                    ? "Apply the AddAgentWorkflows migration and retry."
+                    ? "Apply the JobPilot workflow migrations and retry."
                     : "Check the JobPilot database and retry this workflow.");
         }
     }

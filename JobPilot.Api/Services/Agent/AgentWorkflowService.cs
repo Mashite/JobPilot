@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using JobPilot.Api.Data;
 using JobPilot.Api.Data.Entities;
 using JobPilot.Api.Endpoints;
@@ -22,9 +23,11 @@ internal sealed record AgentAnalysisSummary(Guid AnalysisId, int MatchScore, str
     int MissingRequirements, string Summary, bool IsScoreProvisional = false, int PendingRequirements = 0,
     IReadOnlyList<string>? StrongestAreas = null, IReadOnlyList<string>? GapHighlights = null);
 
-internal sealed record AgentResumeSummary(Guid ResumeId, string Status, string Summary, string EditorPath);
+internal sealed record AgentResumeSummary(Guid ResumeId, string Status, string Summary, string EditorPath,
+    string? Format = null, string? TargetJobTitle = null, int? WordCount = null, int Version = 1,
+    string? Employer = null, Guid? ConversationId = null, int? ApplicationId = null);
 
-internal sealed class AgentWorkflowService(JobPilotDbContext database, CandidateProfileService profiles,
+internal sealed partial class AgentWorkflowService(JobPilotDbContext database, CandidateProfileService profiles,
     CandidateProfileValidator validator, JobAnalysisService jobAnalysis, SemanticJobMatcher matcher, JobMatchReviewStore reviewStore,
     ResumeGeneratorService resumes, IAiModelProvider provider, AgentWorkflowGate gate, ILogger<AgentWorkflowService> logger)
 {
@@ -41,14 +44,17 @@ internal sealed class AgentWorkflowService(JobPilotDbContext database, Candidate
     public Task<AgentWorkflowRecord?> FindAsync(Guid id, CancellationToken cancellationToken) =>
         database.AgentWorkflows.AsNoTracking().SingleOrDefaultAsync(row => row.Id == id, cancellationToken);
 
-    public async Task<AgentWorkflowView?> RunAsync(Guid id, string message, string listing, CancellationToken cancellationToken)
+    public async Task<AgentWorkflowView?> RunAsync(Guid id, string message, string listing, CancellationToken cancellationToken,
+        string? resumeFormat = null, bool includeContact = true)
     {
         if (!gate.Active.TryAdd(id, 0))
             return null;
 
         try
         {
-            var inputHash = JobRequirementCache.Key(JsonSerializer.Serialize(new { message, listing }));
+            var format = ResumeBudget.Resolve(resumeFormat).Name;
+            var inputHash = JobRequirementCache.Key(format == "concise" && includeContact ?
+                JsonSerializer.Serialize(new { message, listing }) : JsonSerializer.Serialize(new { message, listing, format, includeContact }));
             var row = await database.AgentWorkflows.SingleOrDefaultAsync(item => item.Id == id, cancellationToken);
             if (row is null)
             {
@@ -72,6 +78,8 @@ internal sealed class AgentWorkflowService(JobPilotDbContext database, Candidate
                 {
                     await SetStageAsync(row, "intent", token);
                     row.Intent = await GetIntentAsync(message, token);
+                    var employer = Regex.Match(row.JobDescription, @"(?im)^\s*(?:company|employer)\s*:\s*([^\r\n]{1,200})");
+                    row.Employer = employer.Success ? employer.Groups[1].Value.Trim() : null;
                     await database.SaveChangesAsync(token);
                 }
 
@@ -144,8 +152,10 @@ internal sealed class AgentWorkflowService(JobPilotDbContext database, Candidate
                         await SetStageAsync(row, "generating_resume", token);
                         if (validator.Validate(snapshot.Profile).Count > 0)
                             throw new AiProviderException("Master CV needs a verified profile and work experience before a resume can be drafted.");
-                        var draft = await resumes.GenerateAsync(row.JobDescription, snapshot.Profile, token, completed?.MatchingSkills);
+                        var draft = await resumes.GenerateAsync(row.JobDescription, snapshot.Profile, token, completed?.MatchingSkills,
+                            format: RequestedFormat(message) ?? format, includeContact: includeContact, analysis: completed);
                         await SetStageAsync(row, "saving_resume", token);
+                        row.Employer ??= draft.TargetEmployer;
                         row.ResumeJson = JsonSerializer.Serialize(draft, Json);
                         await database.SaveChangesAsync(token);
                     }
@@ -225,6 +235,7 @@ internal sealed class AgentWorkflowService(JobPilotDbContext database, Candidate
     public static AgentWorkflowView View(AgentWorkflowRecord row)
     {
         var analysis = ReadAnalysis(row);
+        var resume = ReadResume(row);
         return new(row.Id, row.Stage, row.State, row.Failure, row.Reply,
             row.State is "failed" or "canceled" || row.State == "completed" && analysis is not null && NeedsSemanticRetry(analysis),
             analysis is null ? null : new(row.Id, analysis.MatchScore,
@@ -236,7 +247,10 @@ internal sealed class AgentWorkflowService(JobPilotDbContext database, Candidate
                 analysis.Suitability?.Areas.Where(area => area.Coverage > 0).Take(3).Select(area => area.Name).ToArray(),
                 analysis.Suitability?.CriticalGaps.Concat(analysis.Suitability.ImportantGaps)
                     .Concat(analysis.Suitability.NeedingClarification).Distinct().Take(3).ToArray()),
-            row.ResumeJson is null ? null : new(row.Id, "completed", "Tailored draft ready for review.", "ai-assistant/resume"));
+            resume is null ? null : new(row.Id, "completed", row.ConversationId is null ? "Tailored draft ready for review." :
+                row.Reply ?? "Resume ready for review.", "ai-assistant/resume",
+                resume.Format, resume.TargetJobTitle, resume.Quality?.WordCount, row.ResumeVersion ?? 1,
+                row.Employer, row.ConversationId ?? row.Id, row.JobApplicationId));
     }
 
     private sealed record IntentResult(string Action);

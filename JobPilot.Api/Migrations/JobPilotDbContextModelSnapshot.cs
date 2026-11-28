@@ -41,6 +41,10 @@ namespace JobPilot.Api.Migrations
             modelBuilder.Entity("JobPilot.Api.Data.Entities.AgentWorkflowRecord", b =>
                 {
                     b.Property<Guid>("Id").HasColumnType("uniqueidentifier");
+                    b.Property<Guid?>("ConversationId").HasColumnType("uniqueidentifier");
+                    b.Property<int?>("ResumeVersion").HasColumnType("int");
+                    b.Property<int?>("JobApplicationId").HasColumnType("int");
+                    b.Property<string>("Employer").HasMaxLength(200).HasColumnType("nvarchar(200)");
                     b.Property<string>("InputHash").IsRequired().HasMaxLength(64).HasColumnType("nvarchar(64)");
                     b.Property<string>("JobDescription").IsRequired().HasColumnType("nvarchar(max)");
                     b.Property<string>("Intent").HasMaxLength(24).HasColumnType("nvarchar(24)");
@@ -52,6 +56,8 @@ namespace JobPilot.Api.Migrations
                     b.Property<string>("ResumeJson").HasColumnType("nvarchar(max)");
                     b.Property<string>("Reply").HasColumnType("nvarchar(max)");
                     b.HasKey("Id");
+                    b.HasIndex("ConversationId", "ResumeVersion").IsUnique()
+                        .HasFilter("[ConversationId] IS NOT NULL AND [ResumeVersion] IS NOT NULL");
                     b.ToTable("AgentWorkflows");
                 });
 

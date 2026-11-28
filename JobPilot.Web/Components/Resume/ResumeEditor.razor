@@ -7,6 +7,12 @@
     var projects = Resume.Projects.Where(HasText).ToList();
     var education = Resume.Education.Where(HasText).ToList();
     var certifications = Resume.Certifications.Where(HasText).ToList();
+    var contact = JoinPresent(" | ", Resume.Location ?? "", Resume.Phone ?? "", Resume.Email ?? "", Resume.LinkedIn ?? "");
+    var skillsByCategory = skills.GroupBy(skill => Resume.SkillCategories.GetValueOrDefault(skill, "Additional skills"));
+    var estimatedWords = new[] { Resume.FullName, Resume.ProfessionalTitle, Resume.ProfessionalSummary, contact }
+        .Concat(skills).Concat(Resume.SkillCategories.Values.Distinct()).Concat(projects).Concat(education).Concat(certifications)
+        .Concat(experienceEntries.SelectMany(role => new[] { role.Company, role.Position, role.StartDate, role.EndDate }.Concat(role.Highlights)))
+        .Sum(text => System.Text.RegularExpressions.Regex.Matches(text ?? "", @"[\p{L}\p{N}#+]+(?:[-'’./][\p{L}\p{N}#+]+)*").Count);
     var hasIdentity = HasText(Resume.FullName) || HasText(Resume.ProfessionalTitle);
     var hasSummary = HasText(Resume.ProfessionalSummary);
     var hasContent = hasIdentity || hasSummary || skills.Count > 0 || experienceEntries.Count > 0 ||
@@ -18,6 +24,22 @@
         <div>
             <h3 tabindex="-1" @ref="editorHeading">Resume Editor</h3>
             <p class="text-muted">Review the live preview, then save your changes or download Word.</p>
+            @if (Resume.Format is { } format)
+            {
+                <p>@(Resume.TargetJobTitle ?? "Tailored draft") · @format · About @estimatedWords words</p>
+            }
+            @if (Resume.Quality is { } quality && quality.Warnings.Count + quality.Errors.Count > 0)
+            {
+                <details>
+                    <summary>Generation quality checks</summary>
+                    <ul>
+                        @foreach (var issue in quality.Warnings.Concat(quality.Errors))
+                        {
+                            <li>@issue</li>
+                        }
+                    </ul>
+                </details>
+            }
         </div>
         <button type="button" class="btn btn-outline-primary preview-jump" @onclick="FocusPreview">
             Jump to preview <span aria-hidden="true">↓</span>
@@ -38,9 +60,21 @@
                                    @bind="Resume.FullName" @bind:event="oninput" @bind:after="NotifyChanged" />
                         </label>
                         <label class="form-field">
-                            <span class="form-label">Professional Title</span>
+                            <span class="form-label">Professional Headline</span>
                             <input class="form-control"
                                    @bind="Resume.ProfessionalTitle" @bind:event="oninput" @bind:after="NotifyChanged" />
+                        </label>
+                        <label class="form-field"><span class="form-label">Email</span>
+                            <input type="email" class="form-control" @bind="Resume.Email" @bind:event="oninput" @bind:after="NotifyChanged" />
+                        </label>
+                        <label class="form-field"><span class="form-label">Phone</span>
+                            <input type="tel" class="form-control" @bind="Resume.Phone" @bind:event="oninput" @bind:after="NotifyChanged" />
+                        </label>
+                        <label class="form-field"><span class="form-label">Location</span>
+                            <input class="form-control" @bind="Resume.Location" @bind:event="oninput" @bind:after="NotifyChanged" />
+                        </label>
+                        <label class="form-field"><span class="form-label">LinkedIn</span>
+                            <input type="url" class="form-control" @bind="Resume.LinkedIn" @bind:event="oninput" @bind:after="NotifyChanged" />
                         </label>
                     </div>
                     @if (!HasText(Resume.FullName))
@@ -183,6 +217,10 @@
                                 {
                                     <p>@Resume.ProfessionalTitle</p>
                                 }
+                                @if (HasText(contact))
+                                {
+                                    <p>@contact</p>
+                                }
                             </header>
                         }
 
@@ -198,7 +236,17 @@
                         {
                             <section class="paper-section">
                                 <h6>Technical Skills</h6>
-                                <p>@string.Join(" | ", skills)</p>
+                                @if (Resume.SkillCategories.Count == 0)
+                                {
+                                    <p>@string.Join(" | ", skills)</p>
+                                }
+                                else
+                                {
+                                    @foreach (var category in skillsByCategory)
+                                    {
+                                        <p><strong>@category.Key</strong> · @string.Join(", ", category)</p>
+                                    }
+                                }
                             </section>
                         }
 

@@ -138,11 +138,11 @@ public sealed class SkillReviewTests : IDisposable
         var after = await generator.GenerateAsync(job, await profiles.GetProfileAsync());
 
         Assert.Equal(["Docker", "C#"], after.TechnicalSkills);
-        Assert.Equal("Developer", after.ProfessionalTitle);
-        Assert.Equal("Builds internal tools.", after.ProfessionalSummary);
+        Assert.Equal("Technical Engineering Professional", after.ProfessionalTitle);
+        Assert.NotEqual("Builds internal tools.", after.ProfessionalSummary);
         var experience = Assert.Single(after.Experiences);
         Assert.Equal("Example Company", experience.Company);
-        Assert.Equal(["Maintained internal tools."], experience.Highlights);
+        Assert.Contains("maintained internal tools", Assert.Single(experience.Highlights));
     }
 
     private async Task<(CandidateProfileService Service, string Path)> CreateProfileAsync()
@@ -183,23 +183,19 @@ public sealed class SkillReviewTests : IDisposable
 
     private sealed class DraftResponse : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = await request.Content!.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = JsonContent.Create(new
                 {
                     message = new
                     {
-                        content = """
-                            {
-                              "professionalTitle": "Unverified title",
-                              "professionalSummary": "Used Kubernetes at a previous employer.",
-                              "selectedSkills": ["Docker", "Kubernetes", "c sharp", "C#"],
-                              "selectedExperienceIndices": [0, 0, 99]
-                            }
-                            """
+                        content = ResumeTestReply.FromOllama(body, "Docker", "Kubernetes", "c sharp", "C#")
                     }
                 })
-            });
+            };
+        }
     }
 }

@@ -1,0 +1,19 @@
+<label>Resume format
+    <select class="form-select" value="@Format" disabled="@Disabled" @onchange="SetFormat">
+        <option value="concise">Concise — One Page</option>
+        <option value="standard">Standard — Two Pages</option>
+        <option value="detailed">Detailed — Up to Three Pages</option>
+    </select>
+</label>
+<label><input type="checkbox" checked="@IncludeContact" disabled="@Disabled" @onchange="SetContact" /> Include saved contact details</label>
+
+@code {
+    [Parameter] public string Format { get; set; } = "concise";
+    [Parameter] public EventCallback<string> FormatChanged { get; set; }
+    [Parameter] public bool IncludeContact { get; set; } = true;
+    [Parameter] public EventCallback<bool> IncludeContactChanged { get; set; }
+    [Parameter] public bool Disabled { get; set; }
+
+    private Task SetFormat(ChangeEventArgs args) => FormatChanged.InvokeAsync(args.Value?.ToString() ?? "concise");
+    private Task SetContact(ChangeEventArgs args) => IncludeContactChanged.InvokeAsync(args.Value is true);
+}

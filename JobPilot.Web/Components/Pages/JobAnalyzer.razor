@@ -7,7 +7,6 @@
 @using JobPilot.Web.Components.Resume
 @using Microsoft.Extensions.Hosting
 @inject IHttpClientFactory HttpClientFactory
-@inject IJSRuntime JS
 @inject ResumeWorkflow ResumeWorkflow
 @inject IWebHostEnvironment HostEnvironment
 
@@ -407,7 +406,7 @@
             <div>
                 <h3 id="resume-heading">Tailored resume</h3>
                 <p class="text-muted">Generate a draft from your profile and the job description, then review and edit it.</p>
-                <label><input type="checkbox" @bind="includeAllExperiences" disabled="@IsBusy" /> Include all Master CV positions</label>
+                <ResumeFormatPicker @bind-Format="resumeFormat" @bind-IncludeContact="includeContact" Disabled="@IsBusy" />
             </div>
             <button type="button" class="btn btn-primary" disabled="@(IsBusy || string.IsNullOrWhiteSpace(jobDescription))" @onclick="OpenOrGenerateResume">
                 @if (pendingOperation == Operation.GenerateResume)
@@ -417,14 +416,6 @@
                 @(pendingOperation == Operation.GenerateResume ? "Generating..." :
                     resume is null ? "Generate Tailored Resume" : "Open Resume Editor")
             </button>
-            @if (resume is not null)
-            {
-                <div class="workflow-feedback">
-                    <button type="button" class="btn btn-outline-primary" disabled="@IsBusy" @onclick="RegenerateResume">
-                        Regenerate draft
-                    </button>
-                </div>
-            }
             @if (pendingOperation == Operation.GenerateResume)
             {
                 <p class="section-status workflow-feedback" role="status">Preparing your resume draft...</p>
@@ -463,6 +454,14 @@
                 </button>
             </div>
             @if (errorOperation == Operation.DownloadResume)
+            {
+                <div class="alert alert-danger" role="alert">@errorMessage</div>
+            }
+            @if (pendingOperation == Operation.GenerateResume)
+            {
+                <p role="status">Preparing a new resume draft…</p>
+            }
+            @if (errorOperation == Operation.GenerateResume)
             {
                 <div class="alert alert-danger" role="alert">@errorMessage</div>
             }
@@ -798,12 +797,6 @@
         return Task.CompletedTask;
     }
 
-    private async Task RegenerateResume()
-    {
-        if (!IsBusy && await JS.InvokeAsync<bool>("confirm", "Replace the current draft? Previously saved versions will remain available."))
-            await GenerateResume();
-    }
-
     private void BackToMatching()
     {
         if (IsBusy)
@@ -823,7 +816,8 @@
             await matchHeading.FocusAsync();
     }
 
-    private bool includeAllExperiences;
+    private string resumeFormat = "concise";
+    private bool includeContact = true;
     private bool loadingDiagnostics;
     private Diagnostics? diagnostics;
     private string? diagnosticError;
@@ -855,13 +849,19 @@
 
     private Task GenerateResume() => ExecuteAsync(Operation.GenerateResume, async client =>
     {
-        var hints = skillReview?.ResumeSkillHints.ToArray() ?? [];
+        var match = reviewPreview ?? matchResult;
+        var hints = (skillReview?.ResumeSkillHints ?? []).Concat(match?.MatchingSkills ?? []).Distinct().ToArray();
         using var response = await client.PostAsJsonAsync("api/resumes/generate", new
         {
             jobDescription,
             confirmedSkills = hints,
             confirmedEvidence = skillReview?.EvidenceFor(hints).Values.ToArray(),
-            includeAllExperiences
+            resumeFormat,
+            includeContact,
+            targetJobTitle = ApplicationTitle,
+            analysis = match is null ? null : new { match.JobTitle, match.Requirements, match.Responsibilities, match.Technologies },
+            evidenceIds = match?.RequirementMatches.Where(item => item.Status is "exact" or "equivalent" or "semantic")
+                .SelectMany(item => item.Citations ?? []).Select(item => item.Id).Distinct().ToArray()
         });
         await response.EnsureJobPilotSuccessAsync();
         var draft = await response.Content.ReadFromJsonAsync<GeneratedResume>()

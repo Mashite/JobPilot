@@ -133,12 +133,12 @@ internal static class JobApplicationEndpoints
         return added ? Results.Created($"/api/applications/{id}/resumes/{savedResume.Id}", result) : Results.Ok(result);
     }
 
-    private static IQueryable<JobApplication> LockApplications(JobPilotDbContext db) =>
+    internal static IQueryable<JobApplication> LockApplications(JobPilotDbContext db) =>
         db.Database.IsSqlServer()
             ? db.JobApplications.FromSqlRaw("SELECT * FROM [JobApplications] WITH (UPDLOCK, HOLDLOCK)")
             : db.JobApplications;
 
-    private static async Task<(SavedResume Resume, bool Added)> AddResumeIfChanged(
+    internal static async Task<(SavedResume Resume, bool Added)> AddResumeIfChanged(
         JobPilotDbContext db, int id, GeneratedResume draft, CancellationToken cancellationToken)
     {
         var latest = await ResumeVersions(db, id).FirstOrDefaultAsync(cancellationToken);

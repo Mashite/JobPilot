@@ -152,12 +152,12 @@ internal sealed class OpenAiModelProvider(
                     _ => null
                 };
                 logger.LogInformation(
-                    "OpenAI request {Model} attempt {Attempt} outcome {Outcome} upstream HTTP {UpstreamStatus} elapsed {ElapsedMs} ms input tokens {InputTokens} output tokens {OutputTokens} total tokens {TotalTokens} response {ResponseId} actual model {ResponseModel} status {ResponseStatus} incomplete reason {IncompleteReason} output limit {OutputLimit} response limit {ResponseLimit} reasoning tokens {ReasoningTokens} stage {Stage} tool {Tool} token retry {TokenRetry} reasoning effort {ReasoningEffort} semantic batch {BatchNumber}/{BatchTotal} requirements {RequirementCount} evidence records {EvidenceCount} batch retry {BatchRetry} prompt characters {PromptCharacters} response bytes {ResponseBytes}",
+                    "OpenAI request {Model} attempt {Attempt} outcome {Outcome} upstream HTTP {UpstreamStatus} elapsed {ElapsedMs} ms input tokens {InputTokens} output tokens {OutputTokens} total tokens {TotalTokens} response {ResponseId} actual model {ResponseModel} status {ResponseStatus} incomplete reason {IncompleteReason} output limit {OutputLimit} response limit {ResponseLimit} reasoning tokens {ReasoningTokens} stage {Stage} tool {Tool} token retry {TokenRetry} reasoning effort {ReasoningEffort} semantic batch {BatchNumber}/{BatchTotal} requirements {RequirementCount} evidence records {EvidenceCount} batch retry {BatchRetry} prompt characters {PromptCharacters} response bytes {ResponseBytes} estimated USD {EstimatedUsd}",
                     settings.Model, attempt, outcome, upstreamStatus, elapsed, inputTokens, outputTokens, totalTokens,
                     responseId, responseModel, responseStatus, incompleteReason, limit, responseLimit, reasoningTokens,
                     request.Operation, tool, isTokenRetry, effort, request.SemanticBatch?.Number, request.SemanticBatch?.Total,
                     request.SemanticBatch?.RequirementCount, request.SemanticBatch?.EvidenceCount, request.SemanticBatch?.Retry,
-                    request.SemanticBatch?.PromptCharacters, responseBytes);
+                    request.SemanticBatch?.PromptCharacters, responseBytes, usageMetrics?.Estimate(inputTokens, outputTokens));
             }
 
             await Task.Delay(delay, cancellationToken);
