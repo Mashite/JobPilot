@@ -261,25 +261,33 @@
         if (await GetCareerAgentModeAsync() is not bool enabled)
             return;
         loadedConversation = id;
-        Conversation.ActiveConversationId = id;
+        Conversation.SetCareerContext(id, null);
         try
         {
             using var client = HttpClientFactory.CreateClient("JobPilotApi");
-            using var request = AgentWorkflowClient.Request(HttpMethod.Get, id, "/active-resume");
-            using var response = await client.SendAsync(request, pageLifetime.Token);
-            if (enabled && response.StatusCode == System.Net.HttpStatusCode.NotFound)
-                return;
-            await response.EnsureJobPilotSuccessAsync(pageLifetime.Token);
-            var latest = await response.Content.ReadFromJsonAsync<AgentWorkflowView>(pageLifetime.Token) ?? throw new JsonException();
-            if (!messages.Any(message => message.Workflow?.Resume?.ResumeId == latest.Resume?.ResumeId))
-                messages.Add(new ChatMessage("assistant", "Here is the active saved resume.", [], latest));
+            AgentWorkflowView? latest;
+            if (enabled)
+            {
+                var context = await AgentWorkflowClient.GetCareerContextAsync(client, id, pageLifetime.Token);
+                Conversation.SetCareerContext(context is null ? null : id, context?.ListingFingerprint);
+                latest = context?.ActiveResume;
+            }
+            else
+            {
+                using var request = AgentWorkflowClient.Request(HttpMethod.Get, id, "/active-resume");
+                using var response = await client.SendAsync(request, pageLifetime.Token);
+                await response.EnsureJobPilotSuccessAsync(pageLifetime.Token);
+                latest = await response.Content.ReadFromJsonAsync<AgentWorkflowView>(pageLifetime.Token) ?? throw new JsonException();
+            }
+            if (latest?.Resume is { } saved && !messages.Any(message => message.Workflow?.Resume?.ResumeId == saved.ResumeId))
+                messages.Add(new ChatMessage("assistant", "Here is the active saved resume.", [], latest, CareerConversationId: enabled ? id : null));
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException)
         {
             if (!pageLifetime.IsCancellationRequested)
             {
                 errorMessage = "JobPilot could not load the active resume for this conversation.";
-                Conversation.ActiveConversationId = null;
+                Conversation.SetCareerContext(null, null);
             }
         }
     }
@@ -324,15 +332,12 @@
         var input = new AgentChatRequest(message, description, resumeFormat, includeContact);
         if (careerAgentEnabled == true)
         {
-            // A fresh listing starts a new conversation. Questions without a listing retain the current context.
-            var id = description is null ? Conversation.ActiveConversationId ?? Guid.NewGuid() : Guid.NewGuid();
-            var history = id == Conversation.ActiveConversationId
-                ? messages.Where(item => !string.IsNullOrWhiteSpace(item.Content)).TakeLast(8)
-                    .Select(item => new CareerChatContext(item.Role, item.Content[..Math.Min(4_000, item.Content.Length)])).ToArray()
-                : Array.Empty<CareerChatContext>();
+            var id = Conversation.SelectCareerConversation(description);
+            var history = messages.Where(item => item.CareerConversationId == id && !string.IsNullOrWhiteSpace(item.Content)).TakeLast(8)
+                .Select(item => new CareerChatContext(item.Role, item.Content[..Math.Min(4_000, item.Content.Length)])).ToArray();
             Conversation.LastCareerTurn = (id, Guid.NewGuid(), new CareerChatRequest(message, description, resumeFormat, includeContact, history));
             userMessage = "";
-            messages.Add(new ChatMessage("user", message, []));
+            messages.Add(new ChatMessage("user", message, [], CareerConversationId: id));
             scrollPending = true;
             await RunCareerTurn(Conversation.LastCareerTurn.Value);
             return;
@@ -445,7 +450,7 @@
                 };
                 var reply = new ChatMessage("assistant", result.Message ?? summary, [],
                     new AgentWorkflowView(result.Id, "completed", "completed", null, result.Message, result.CanRetry, null, result.Resume),
-                    result.Assessment);
+                    result.Assessment, result.ConversationId);
                 var existing = messages.FindIndex(item => item.Workflow?.Id == result.Id);
                 if (existing < 0)
                     messages.Add(reply);
@@ -455,7 +460,8 @@
             }
             if (result.Error is null || result.Resume is not null || result.Assessment is not null)
             {
-                Conversation.ActiveConversationId = loadedConversation = result.ConversationId;
+                loadedConversation = result.ConversationId;
+                Conversation.AcceptCareerTurn(result.ConversationId, turn.Request.JobDescription);
                 jobDescription = "";
                 Navigation.NavigateTo(Navigation.GetUriWithQueryParameter("conversation", result.ConversationId), replace: true);
             }
@@ -652,7 +658,8 @@
         lastWorkflow = null;
         Conversation.LastResumeTurn = null;
         Conversation.LastCareerTurn = null;
-        Conversation.ActiveConversationId = loadedConversation = null;
+        Conversation.SetCareerContext(null, null);
+        loadedConversation = null;
         canRetry = false;
         jobDescription = "";
         userMessage = "";

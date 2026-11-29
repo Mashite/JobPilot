@@ -15,7 +15,6 @@ internal sealed record CareerResumeRepair(Guid DraftId, string[] Fields, CareerR
 internal sealed record CareerQualification(string Requirement, string ListingExcerpt, string Importance,
     string Group, string Status, string Explanation, string[] EvidenceIds);
 internal sealed record CareerAssessment(string RoleTitle, string Overview, CareerQualification[] Qualifications);
-internal sealed record CareerGroundedClaim(string Claim, string[] Sources);
 
 internal static partial class CareerAgentArtifacts
 {
@@ -68,8 +67,9 @@ internal static partial class CareerAgentArtifacts
                 !ValidText(Whitespace().Replace(text, " ").Trim(), maxLength))
                 throw new CareerToolException("Supply statement text within the section length limit.", "invalid_statement", Fields: [field + ".text"]);
             text = Whitespace().Replace(text, " ").Trim();
-            var sources = evidence.Resolve(statement!.EvidenceIds, roleIndex, field + ".evidenceIds").Select(item => item.Text).ToArray();
-            AddClaim(text, sources, checks, field: field + ".text");
+            var cited = evidence.Resolve(statement!.EvidenceIds, roleIndex, field + ".evidenceIds", text);
+            AddClaim(text, cited.Select(item => item.Text).ToArray(), checks, field: field + ".text", evidenceIds: statement.EvidenceIds,
+                groundedSources: cited.Select(item => $"{item.Section}: {item.Text}").ToArray());
             resume.SupportingEvidence[key] = evidence.PersistentIds(statement.EvidenceIds);
             return text;
         }
@@ -185,7 +185,7 @@ internal static partial class CareerAgentArtifacts
             analysis.Qualifications is not { Length: >= 1 and <= 40 })
             throw new CareerToolException("A saved assessment needs a job listing, role title, overview, and one to forty qualifications.",
                 "invalid_assessment", Retryable: !string.IsNullOrWhiteSpace(listing), Fields: ["roleTitle", "overview", "qualifications"]);
-        foreach (var item in analysis.Qualifications)
+        foreach (var (item, index) in analysis.Qualifications.Select((item, index) => (item, index)))
         {
             if (item is null || !ValidText(item.Requirement, 300) || !ValidText(item.Group, 100) || !ValidText(item.Explanation, 600) ||
                 item.Importance is not ("required" or "preferred" or "unclear") ||
@@ -193,25 +193,30 @@ internal static partial class CareerAgentArtifacts
                 !ValidText(item.ListingExcerpt, 900) || !ContainsExcerpt(listing, item.ListingExcerpt))
                 throw new CareerToolException("Each qualification needs a valid status, importance, group, and excerpt from the current listing.",
                     "invalid_qualification", Fields: ["qualifications"]);
+            var path = $"qualifications.{index}";
             var sources = item.Status == "unverified" && item.EvidenceIds is null or { Length: 0 }
                 ? []
-                : evidence.Resolve(item.EvidenceIds).Select(fact => "Candidate evidence: " + fact.Text).ToArray();
+                : evidence.Resolve(item.EvidenceIds, field: path + ".evidenceIds", statement: item.Explanation)
+                    .Select(fact => $"Candidate evidence ({fact.Section}): {fact.Text}").ToArray();
             AddClaim($"{item.Importance} job qualification: {item.Requirement}. Candidate assessment ({item.Status}): {item.Explanation}",
-                [.. sources, "Job listing only: " + item.ListingExcerpt], checks, checkNumbers: false);
+                [.. sources, "Job listing only: " + item.ListingExcerpt], checks, checkNumbers: false, field: path + ".explanation", evidenceIds: item.EvidenceIds);
         }
         var assessmentSources = checks.SelectMany(check => check.Sources).Distinct(StringComparer.Ordinal).ToArray();
-        checks.Add(new(analysis.Overview, assessmentSources));
+        checks.Add(new(analysis.Overview, assessmentSources, "overview", analysis.Qualifications.SelectMany(item => item.EvidenceIds ?? [])
+            .Distinct(StringComparer.Ordinal).ToArray()));
     }
 
-    private static void AddClaim(string text, string[] sources, List<CareerGroundedClaim> checks, bool checkNumbers = true, string field = "qualifications")
+    private static void AddClaim(string text, string[] sources, List<CareerGroundedClaim> checks, bool checkNumbers = true, string field = "qualifications",
+        string[]? evidenceIds = null, string[]? groundedSources = null)
     {
         if (checkNumbers)
         {
             var sourceNumbers = Number().Matches(string.Join(' ', sources)).Select(match => match.Value).ToHashSet();
             if (Number().Matches(text).Any(match => !sourceNumbers.Contains(match.Value)))
-                throw new CareerToolException("A cited source must support every numeric claim.", "unsupported_number", Fields: [field]);
+                throw new CareerToolException("A cited source must support every numeric claim.", "unsupported_number", Fields: [field],
+                    Issues: [CareerGrounding.Issue(field, evidenceIds, "unsupported_metric", "The cited excerpts do not contain the stated number.", text)]);
         }
-        checks.Add(new(text, sources));
+        checks.Add(new(text, groundedSources ?? sources, field, evidenceIds ?? []));
     }
 
     private static string? ListingValue(string? text, string listing, int limit, string field)

@@ -155,16 +155,18 @@ internal sealed class CareerAgentEvidence
         return new(page, null);
     }
 
-    public CareerEvidenceItem[] Resolve(string[]? ids, int? roleIndex = null, string field = "evidenceIds")
+    public CareerEvidenceItem[] Resolve(string[]? ids, int? roleIndex = null, string field = "evidenceIds", string? statement = null)
     {
         if (ids is null || ids.Length is < 1 or > 8 || ids.Any(id => id is null || !supplied.Contains(id)) ||
             ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
             throw new CareerToolException("Cite one to eight distinct evidence IDs returned by a context tool in this turn.",
-                "invalid_evidence_ids", Fields: [field], Recovery: "Use the IDs already returned by a candidate context tool.");
+                "invalid_evidence_ids", Fields: [field], Recovery: "Use the IDs already returned by a candidate context tool.",
+                Issues: [CareerGrounding.Issue(field, ids, "invalid_evidence_ids", "Use distinct references from this turn's candidate evidence.", statement)]);
         var facts = ids.Select(id => byId[id]).ToArray();
         if (facts.Any(fact => !fact.Verified || roleIndex is not null && fact.RoleIndex != roleIndex))
             throw new CareerToolException("Use verified evidence from the relevant employment entry for this claim.",
-                "evidence_scope_mismatch", Fields: [field], Recovery: "Use a verified ID that matches the item's role index.");
+                "evidence_scope_mismatch", Fields: [field], Recovery: "Use a verified ID that matches the item's role index.",
+                Issues: [CareerGrounding.Issue(field, ids, "evidence_scope_mismatch", "The evidence was unverified or from a different employment entry.", statement)]);
         return facts;
     }
 
@@ -181,12 +183,13 @@ internal sealed class CareerAgentEvidence
 }
 
 internal sealed record CareerToolError(string Code, string Message, bool Retryable, string[] Fields,
-    string? Prerequisite = null, string? Recovery = null, CareerToolLimit? Limit = null);
+    string? Prerequisite = null, string? Recovery = null, CareerToolLimit? Limit = null, CareerClaimIssue[]? Issues = null);
 
 internal sealed record CareerToolLimit(int Maximum, int Actual, string Unit);
 
 internal sealed class CareerToolException(string message, string code = "validation_failed", bool Retryable = true,
-    string[]? Fields = null, string? Prerequisite = null, string? Recovery = null, CareerToolLimit? Limit = null) : Exception(message)
+    string[]? Fields = null, string? Prerequisite = null, string? Recovery = null, CareerToolLimit? Limit = null,
+    CareerClaimIssue[]? Issues = null) : Exception(message)
 {
-    public CareerToolError Error { get; } = new(code, message, Retryable, Fields ?? [], Prerequisite, Recovery, Limit);
+    public CareerToolError Error { get; } = new(code, message, Retryable, Fields ?? [], Prerequisite, Recovery, Limit, Issues);
 }

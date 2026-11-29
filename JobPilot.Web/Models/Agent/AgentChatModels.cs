@@ -14,7 +14,7 @@ public sealed record AgentToolResult(
     [property: JsonRequired] JsonElement Result);
 
 public sealed record ChatMessage(string Role, string Content, List<AgentToolResult> Tools, AgentWorkflowView? Workflow = null,
-    CareerAssessmentView? Assessment = null);
+    CareerAssessmentView? Assessment = null, Guid? CareerConversationId = null);
 public sealed record CareerAssessmentView(string RoleTitle, string Overview, IReadOnlyList<CareerQualificationView> Qualifications);
 public sealed record CareerQualificationView(string Requirement, string Importance, string Group, string Status, string Explanation);
 internal sealed record CareerChatContext(string Role, string Text);
@@ -22,6 +22,7 @@ internal sealed record CareerChatRequest(string Message, string? JobDescription,
     CareerChatContext[] History);
 internal sealed record CareerChatResult(Guid Id, Guid ConversationId, string? Message, string? Error, bool CanRetry,
     AgentResumeSummary? Resume, CareerAssessmentView? Assessment, byte[]? Document, string? ResumeStatus);
+internal sealed record CareerConversationContext(string? ListingFingerprint, AgentWorkflowView? ActiveResume);
 
 public sealed record AgentWorkflowView(Guid Id, string Stage, string State, string? Error, string? Message, bool CanRetry,
     AgentAnalysisSummary? Analysis, AgentResumeSummary? Resume)

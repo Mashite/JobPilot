@@ -642,7 +642,8 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
             if (ToolResult(request, "get_candidate_profile") is not { } evidence)
                 return Calls(Call("get_candidate_profile", new { offset = 0 }));
             return Calls(Call("save_resume", new CareerResumeDraft(new("Teacher", [FindEvidence(evidence, "Teacher")]),
-                new("Mentored students.", [FindEvidence(evidence, "Mentored students.")]), null, null, null, null, null, null)));
+                new("Mentored students.", [FindEvidence(evidence, "Mentored students.")]), null, null, null, null, null, null)),
+                Call("export_resume", new { version = (int?)null }));
         };
         var conversation = Guid.NewGuid();
         var result = await app.Send(conversation, Guid.NewGuid(), new("Save a resume.", null, null, false, []));
@@ -650,11 +651,13 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         Assert.Contains("could not be saved", result.Error);
         Assert.Null(result.Message);
         Assert.Null(result.Resume);
+        Assert.Null(result.Document);
         Assert.True(result.CanRetry);
         Assert.Equal(3, app.Provider.Calls);
         using var absent = await app.Client.GetAsync($"api/agent/workflows/{conversation:D}/active-resume");
         Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
         Assert.Equal("persistence_failed", app.ToolExecutions.Last()["ErrorCode"]);
+        Assert.DoesNotContain(app.ToolExecutions, item => Equals(item["ToolName"], "export_resume"));
     }
 
     [Fact]
@@ -673,21 +676,30 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task UnknownToolsAndUnsupportedClaimsCannotPersistAResume(bool invalidReference)
+    [InlineData("unsupported_credential")]
+    [InlineData("invalid_evidence_ids")]
+    [InlineData("citation_mismatch")]
+    public async Task UnknownToolsAndUnsupportedClaimsCannotPersistAResume(string reason)
     {
+        var invalidReference = reason == "invalid_evidence_ids";
         await using var app = await CareerTestApp.StartAsync(Profile("Teacher", "Taught writing.", true));
-        app.Provider.UnsupportedClaims = [1];
+        app.Provider.Grounding = _ => [new(1, reason)];
         app.Provider.Next = request =>
         {
+            if (Observe(request, "save_resume") is { } rejected)
+            {
+                var issue = rejected.GetProperty("issues")[0];
+                Assert.Equal("summary", issue.GetProperty("claimId").GetString());
+                Assert.Equal(invalidReference ? "summary.evidenceIds" : "summary.text", issue.GetProperty("path").GetString());
+                Assert.Equal(reason, issue.GetProperty("reasonCode").GetString());
+                Assert.NotEqual(Guid.Empty, rejected.GetProperty("draftId").GetGuid());
+                return Answer("The draft could not be saved.");
+            }
             var context = ToolResult(request, "get_candidate_profile");
             if (context is null)
                 return Calls(Call("get_candidate_profile", new { offset = 0 }), Call("unlisted_tool", new { }));
             Assert.Contains(request.History.OfType<AiToolResultMessage>(), item => item.Call.Name == "unlisted_tool" &&
                 !item.Result.GetProperty("ok").GetBoolean());
-            if (request.History.OfType<AiToolResultMessage>().Any(item => item.Call.Name == "save_resume"))
-                return Answer("The draft could not be saved.");
             return Calls(Call("save_resume", new CareerResumeDraft(new("Teacher", [FindEvidence(context.Value, "Teacher")]),
                 new("Holds a professional license.", [invalidReference ? "unknown-id" : FindEvidence(context.Value, "Taught writing.")]),
                 null, null, null, null, null, null)));
@@ -699,6 +711,155 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         using var absent = await app.Client.GetAsync($"api/agent/workflows/{conversation:D}/active-resume");
         Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
         Assert.Equal(invalidReference ? 0 : 1, app.Provider.VerificationCalls);
+    }
+
+    [Fact]
+    public async Task GroundingCombinesCitedSourcesAndRepairsOnlyTheRejectedClaimBeforeExport()
+    {
+        const string fact = "Cataloged recordings for public access.";
+        const string companion = "Trained volunteers to locate and handle recordings.";
+        const string irrelevant = "Organized an unrelated charity lunch.";
+        const string unsupported = "Holds a professional preservation license.";
+        const string paraphrase = "Made recordings accessible and taught volunteers how to handle them.";
+        const string capability = "Collection access and practical training";
+        var profile = Profile("Archivist", fact, true);
+        profile.Experiences[0].Achievements = [companion, irrelevant];
+        await using var app = await CareerTestApp.StartAsync(profile);
+        app.Provider.ReportedInput = 700;
+        app.Provider.Grounding = request =>
+        {
+            Assert.Contains("even if the capability label does not occur verbatim", request.Instructions);
+            var payload = Assert.Single(request.History.OfType<AiUserMessage>()).Text;
+            Assert.DoesNotContain(irrelevant, payload);
+            using var json = JsonDocument.Parse(payload);
+            var claims = json.RootElement.GetProperty("claims").EnumerateArray().ToArray();
+            var summary = claims.Single(item => item.GetProperty("path").GetString() == "summary.text");
+            Assert.Equal(2, summary.GetProperty("sources").GetArrayLength());
+            if (summary.GetProperty("claim").GetString() == unsupported)
+            {
+                Assert.Contains(claims, item => item.GetProperty("claim").GetString() == capability && item.GetProperty("sources").GetArrayLength() == 2);
+                Assert.Contains(claims, item => item.GetProperty("claim").GetString() == "Archivist");
+                return [new(summary.GetProperty("index").GetInt32(), "unsupported_credential")];
+            }
+            Assert.Equal(paraphrase, summary.GetProperty("claim").GetString());
+            Assert.Single(claims);
+            return [];
+        };
+        app.Provider.Next = request =>
+        {
+            if (Observe(request, "export_resume") is { } export && export.GetProperty("ok").GetBoolean())
+                return Answer("Saved and exported the corrected resume.");
+            if (Observe(request, "repair_resume_draft") is not null)
+                return Calls(Call("export_resume", new { version = (int?)null }));
+            if (Observe(request, "save_resume") is { } failure)
+            {
+                var issue = failure.GetProperty("issues")[0];
+                Assert.Equal("unsupported_credential", issue.GetProperty("reasonCode").GetString());
+                Assert.Equal(unsupported, issue.GetProperty("statement").GetString());
+                Assert.Equal("summary", failure.GetProperty("repairableFields")[0].GetString());
+                if (Observe(request, "export_resume") is not { } blockedExport)
+                    return Calls(Call("export_resume", new { version = (int?)null }));
+                Assert.Equal("draft_not_saved", blockedExport.GetProperty("code").GetString());
+                Assert.Equal(failure.GetProperty("draftId").GetGuid(), blockedExport.GetProperty("draftId").GetGuid());
+                var ids = issue.GetProperty("evidenceIds").Deserialize<string[]>(Json)!;
+                return Calls(Call("repair_resume_draft", new CareerResumeRepair(failure.GetProperty("draftId").GetGuid(), ["summary"],
+                    new(null, new(paraphrase, ids), null, null, null, null, null, null))));
+            }
+            if (ToolResult(request, "read_master_cv") is not { } evidence)
+                return Calls(Call("read_master_cv", new { offset = 0 }));
+            string[] idsForWork = [FindEvidence(evidence, fact), FindEvidence(evidence, companion)];
+            return Calls(Call("save_resume", new CareerResumeDraft(new("Archivist", [FindEvidence(evidence, "Archivist")]),
+                new(unsupported, idsForWork), [new(capability, "Archive operations", idsForWork)], null, null, null, null, null)));
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Save and export a resume.", null, null, false, []));
+        Assert.Null(result.Error);
+        Assert.NotNull(result.Document);
+        var artifact = await app.Resume(result.Resume!.ResumeId);
+        Assert.Equal(paraphrase, artifact.ProfessionalSummary);
+        Assert.Equal("Archivist", artifact.ProfessionalTitle);
+        Assert.Equal(capability, Assert.Single(artifact.TechnicalSkills));
+        Assert.Equal(2, Assert.Single(artifact.SupportingEvidence, item => item.Key.StartsWith("skills:", StringComparison.Ordinal)).Value.Length);
+        var operation = Assert.Single(app.Traces);
+        Assert.Equal(2, operation["VerificationCalls"]);
+        Assert.Equal(1400, operation["VerificationInputTokens"]);
+        Assert.Equal(200, operation["VerificationOutputTokens"]);
+        Assert.Equal(app.Provider.Calls * 700, operation["InputTokens"]);
+        Assert.Equal(app.Provider.Calls * 100, operation["OutputTokens"]);
+        Assert.Equal(2, app.ProviderRequests.Count(item => Equals(item["Purpose"], "verification")));
+        Assert.Contains(app.ContextEvents, item => Equals(item["CompactionReason"], "scoped_repair"));
+        Assert.DoesNotContain(unsupported, string.Join(" ", app.ToolExecutions.SelectMany(item => item.Values)));
+    }
+
+    [Fact]
+    public void NumericClaimCannotPassThroughToTheSupportCheckerWithoutADocumentedNumber()
+    {
+        const string fact = "Cataloged recordings.";
+        var profile = Profile("Archivist", fact, false);
+        var evidence = new CareerAgentEvidence(profile, 1_000);
+        var items = evidence.Read(0, 8000).Items;
+        var id = items.Single(item => item.Text == fact).Id;
+        var draft = new CareerResumeDraft(new("Archivist", [items.Single(item => item.Text == "Archivist").Id]),
+            new("Cataloged 900 recordings.", [id]), null, null, null, null, null, null);
+        var error = Assert.Throws<CareerToolException>(() => CareerAgentArtifacts.Assemble(draft, null, profile, evidence, "", null, false, []));
+        Assert.Equal("unsupported_number", error.Error.Code);
+        var issue = Assert.Single(error.Error.Issues!);
+        Assert.Equal("unsupported_metric", issue.ReasonCode);
+        Assert.Equal("summary.text", issue.Path);
+        Assert.Equal([id], issue.EvidenceIds);
+    }
+
+    [Fact]
+    public async Task ReopeningConversationAndPastingSameListingKeepsSavedVersionOne()
+    {
+        const string listing = "Archive collections specialist.\nWork with sound collections.";
+        const string fact = "Cataloged recordings.";
+        await using var app = await CareerTestApp.StartAsync(Profile("Archivist", fact, false));
+        app.Provider.Next = request =>
+        {
+            if (ToolResult(request, "save_resume") is not null)
+                return Answer("Saved Version 1.");
+            if (ToolResult(request, "get_candidate_profile") is not { } evidence)
+                return Calls(Call("get_candidate_profile", new { offset = 0 }));
+            return Calls(Call("save_resume", new CareerResumeDraft(new("Archivist", [FindEvidence(evidence, "Archivist")]),
+                new(fact, [FindEvidence(evidence, fact)]), null, null, null, null, null, null)));
+        };
+        var conversation = Guid.NewGuid();
+        var saved = await app.Send(conversation, Guid.NewGuid(), new("Save a resume.", listing, null, false, []));
+        var reopened = await AgentWorkflowClient.GetCareerContextAsync(app.Client, conversation, CancellationToken.None);
+        Assert.Equal(saved.Resume!.ResumeId, reopened!.ActiveResume!.Resume!.ResumeId);
+        var web = new AgentConversationState();
+        web.SetCareerContext(conversation, reopened.ListingFingerprint);
+        Assert.Equal(conversation, web.SelectCareerConversation(null));
+        Assert.Equal(conversation, web.SelectCareerConversation(" " + listing + " "));
+        Assert.Equal(conversation, web.SelectCareerConversation(listing.ReplaceLineEndings("\r\n")));
+        var different = web.SelectCareerConversation("A different posting.");
+        Assert.NotEqual(conversation, different);
+
+        app.Provider.Next = request =>
+        {
+            if (ToolResult(request, "get_resume") is not { } found)
+                return Calls(Call("get_resume", new { version = 1 }));
+            Assert.Equal(saved.Resume.ResumeId, found.GetProperty("resumeId").GetGuid());
+            if (ToolResult(request, "export_resume") is not { } exported)
+                return Calls(Call("export_resume", new { version = 1 }));
+            Assert.Equal(saved.Resume.ResumeId, exported.GetProperty("resumeId").GetGuid());
+            return Answer("Here is Version 1 and its DOCX.");
+        };
+        var same = await app.Send(conversation, Guid.NewGuid(), new("Find and export Version 1.", listing.ReplaceLineEndings("\r\n"), null, false, []));
+        Assert.Equal("previously_saved", same.ResumeStatus);
+        Assert.Equal(saved.Resume.ResumeId, same.Resume!.ResumeId);
+        Assert.NotNull(same.Document);
+
+        app.Provider.Next = request =>
+        {
+            if (ToolResult(request, "get_resume") is not { } found)
+                return Calls(Call("get_resume", new { version = 1 }));
+            Assert.Equal("not_found", found.GetProperty("status").GetString());
+            return Answer("There is no resume in this conversation.");
+        };
+        var independent = await app.Send(different, Guid.NewGuid(), new("Find Version 1.", "A different posting.", null, false, []));
+        Assert.Null(independent.Resume);
+        Assert.Equal(fact, (await app.Resume(saved.Resume.ResumeId)).ProfessionalSummary);
     }
 
     [Fact]
@@ -771,7 +932,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         public Func<AiRequest, AiAssistantMessage> Next { get; set; } = _ => throw new InvalidOperationException();
         public int Calls { get; private set; }
         public int VerificationCalls { get; private set; }
-        public int[] UnsupportedClaims { get; set; } = [];
+        public Func<AiRequest, CareerGroundingRejection[]>? Grounding { get; set; }
         public int? ReportedInput { get; set; }
         public List<string> Executed { get; } = [];
 
@@ -783,7 +944,8 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
             if (request.OutputSchema is not null)
             {
                 VerificationCalls++;
-                return Task.FromResult(Answer(JsonSerializer.Serialize(new { unsupportedClaims = UnsupportedClaims }, Json)));
+                var issues = Grounding?.Invoke(request) ?? [];
+                return Task.FromResult(Answer(JsonSerializer.Serialize(new CareerGroundingResult(issues), Json)));
             }
             Assert.Equal(CareerAgentTools.Catalog, request.Tools);
             var reply = Next(request);

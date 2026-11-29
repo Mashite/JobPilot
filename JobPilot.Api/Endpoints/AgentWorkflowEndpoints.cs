@@ -1,5 +1,6 @@
 using System.Data.Common;
 using JobPilot.Api.Models.Agent;
+using JobPilot.Api.Services;
 using JobPilot.Api.Services.Agent;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
@@ -41,6 +42,17 @@ internal static class AgentWorkflowEndpoints
                     ConversationId = row.ConversationId ?? row.Id, ResumeId = row.Id }) : Results.NotFound());
         group.MapGet("/active-resume", async (Guid id, AgentWorkflowService workflows, CancellationToken token) =>
             await workflows.GetActiveResumeAsync(id, token) is { } current ? Results.Ok(current) : Results.NotFound());
+        group.MapGet("/career-context", async (Guid id, AgentWorkflowService workflows, CancellationToken token) =>
+        {
+            var root = await workflows.FindAsync(id, token);
+            if (root is not { ConversationId: null })
+                return Results.NotFound();
+            return Results.Ok(new
+            {
+                listingFingerprint = string.IsNullOrWhiteSpace(root.JobDescription) ? null : JobRequirementCache.Key(CareerAgentService.NormalizeListing(root.JobDescription)),
+                activeResume = await workflows.GetActiveResumeAsync(id, token)
+            });
+        });
         group.MapPost("/turns/{operation:guid}", async (Guid id, Guid operation, AgentRequest request,
             AgentWorkflowService workflows, CancellationToken token) =>
         {

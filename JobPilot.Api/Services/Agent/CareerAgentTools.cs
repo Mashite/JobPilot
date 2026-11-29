@@ -51,11 +51,11 @@ internal static class CareerAgentTools
             Shape([("resumeId", Text), ("changes", Draft(revision: true))])),
         Tool("repair_resume_draft", "Apply a scoped correction to the unsaved draft in this turn, then validate and save it. Use the returned draft ID and select only affected fields. Set all other fields in changes to null.",
             Shape([("draftId", Text), ("fields", List(Choice(CareerPendingDraft.Sections))), ("changes", Draft(revision: true))])),
-        Tool("export_resume", "Render a saved resume as DOCX. Use null for the active version.", Shape([("version", OptionalInteger)]))
+        Tool("export_resume", "Render a persisted resume in this conversation as DOCX. Use null for the active saved version. A draft ID or failed save cannot be exported. Use an explicit version to export an earlier saved version.", Shape([("version", OptionalInteger)]))
     ];
 
     public static readonly JsonElement GroundingSchema =
-        JsonSerializer.SerializeToElement(Shape([("unsupportedClaims", List(Integer))]));
+        JsonSerializer.SerializeToElement(Shape([("issues", List(Shape([("index", Integer), ("reason", Choice(CareerGrounding.ReasonCodes))])))]));
 
     private static Ai.AiTool Tool(string name, string description, object schema) =>
         new(name, description, JsonSerializer.SerializeToElement(schema));

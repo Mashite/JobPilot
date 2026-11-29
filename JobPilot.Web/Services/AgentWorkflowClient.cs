@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using System.Text.Json;
+using JobPilot.Web.Models.Agent;
 
 namespace JobPilot.Web.Services;
 
@@ -15,6 +16,16 @@ internal static class AgentWorkflowClient
         await response.EnsureJobPilotSuccessAsync(cancellationToken);
         var mode = await response.Content.ReadFromJsonAsync<AssistantMode>(cancellationToken);
         return mode?.CareerAgentEnabled ?? throw new JsonException("The API did not report the Assistant mode.");
+    }
+
+    public static async Task<CareerConversationContext?> GetCareerContextAsync(HttpClient client, Guid id, CancellationToken cancellationToken)
+    {
+        using var request = Request(HttpMethod.Get, id, "/career-context");
+        using var response = await client.SendAsync(request, cancellationToken);
+        if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
+            return null;
+        await response.EnsureJobPilotSuccessAsync(cancellationToken);
+        return await response.Content.ReadFromJsonAsync<CareerConversationContext>(cancellationToken) ?? throw new JsonException();
     }
 
     private static HttpRequestMessage LocalRequest(HttpMethod method, string path)
