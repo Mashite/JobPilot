@@ -57,6 +57,7 @@ internal sealed class OllamaModelProvider(HttpClient client, string model) : IAi
 
     private static AiAssistantMessage ParseReply(JsonElement payload)
     {
+        AiTurnMetrics.Record(TokenCount(payload, "prompt_eval_count"), TokenCount(payload, "eval_count"));
         var message = payload.GetProperty("message");
         var text = message.TryGetProperty("content", out var content) ? content.GetString() ?? "" : "";
         var calls = new List<AiToolCall>();
@@ -82,4 +83,8 @@ internal sealed class OllamaModelProvider(HttpClient client, string model) : IAi
 
         return new(text, calls) { ProviderContent = message.Clone() };
     }
+
+    private static int? TokenCount(JsonElement payload, string name) =>
+        payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty(name, out var value) &&
+        value.ValueKind == JsonValueKind.Number && value.TryGetInt32(out var count) && count >= 0 ? count : null;
 }

@@ -37,6 +37,7 @@ internal static class Program
         builder.Services.AddScoped<ResumeGeneratorService>();
         builder.Services.AddScoped<JobPilotAgentService>();
         builder.Services.AddScoped<AgentWorkflowService>();
+        builder.Services.AddScoped<CareerAgentService>();
         builder.Services.AddSingleton<AgentWorkflowGate>();
         builder.Services.AddJobPilotAi(builder.Configuration);
 

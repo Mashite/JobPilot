@@ -5,6 +5,7 @@
 @using System.Text.Json
 @using JobPilot.Web.Models
 @using JobPilot.Web.Models.Agent
+@using JobPilot.Web.Components.Resume
 @inject IHttpClientFactory HttpClientFactory
 @inject IJSRuntime JS
 @inject AgentResumeDraftState ResumeDraftState
@@ -16,7 +17,11 @@
 
 <div class="page-intro">
     <h2>JobPilot AI Assistant</h2>
-    <p>Ask about a job, compare it with your profile, or draft a tailored resume.</p>
+    <p>Ask about a job, or draft and revise a tailored resume in conversation.</p>
+    @if (Conversation.ActiveConversationId is not null)
+    {
+        <p class="text-muted">Continue this conversation, or paste a different job listing to start a new one.</p>
+    }
     @if (ResumeDraftState.Current is not null)
     {
         <a href="ai-assistant/resume">Return to resume draft</a>
@@ -80,6 +85,12 @@
                     }
                     @if (workflow.Resume is { } savedResume)
                     {
+                        <p><strong>@(savedResume.TargetJobTitle ?? "Tailored resume")</strong>
+                            @if (savedResume.Employer is { } employer) { <span> · @employer</span> }
+                            · Version @savedResume.Version · @savedResume.Format
+                            @if (savedResume.WordCount is int draftWords) { <span> · @draftWords words</span> }
+                        </p>
+                        <p>@savedResume.Summary</p>
                         <div class="actions">
                             <button type="button" class="btn btn-primary" disabled="@(isSending || openingArtifact)"
                                     @onclick="() => OpenWorkflowResume(savedResume, download: false)">Edit Resume</button>
@@ -87,6 +98,24 @@
                                     @onclick="() => OpenWorkflowResume(savedResume, download: true)">Download DOCX</button>
                         </div>
                     }
+                }
+
+                @if (message.Assessment is { } assessment)
+                {
+                    <details class="tool-result">
+                        <summary>@assessment.RoleTitle assessment</summary>
+                        <p>@assessment.Overview</p>
+                        @foreach (var group in assessment.Qualifications.GroupBy(item => item.Group))
+                        {
+                            <h5>@group.Key</h5>
+                            <ul>
+                                @foreach (var item in group)
+                                {
+                                    <li><strong>@item.Requirement</strong> · @item.Importance · @item.Status.Replace('_', ' ')<br />@item.Explanation</li>
+                                }
+                            </ul>
+                        }
+                    </details>
                 }
 
                 @if (message.Tools.Count > 0)
@@ -129,6 +158,10 @@
                       placeholder="Paste the job listing" @bind="jobDescription" @bind:event="oninput"
                       maxlength="80000" disabled="@isSending"></textarea>
         </div>
+        @if (!string.IsNullOrWhiteSpace(jobDescription))
+        {
+            <ResumeFormatPicker @bind-Format="resumeFormat" @bind-IncludeContact="includeContact" Disabled="@isSending" />
+        }
         <div>
             <label class="form-label" for="assistant-message">User Message</label>
             <textarea id="assistant-message" class="form-control" rows="2" @ref="messageInput"
@@ -169,6 +202,7 @@
     ];
 
     private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
+    [SupplyParameterFromQuery(Name = "conversation")] public Guid? ConversationId { get; set; }
     private List<ChatMessage> messages => Conversation.Messages;
     private readonly Dictionary<AgentToolResult, (AgentResumeResult Result, string? JobDescription)> resumeResults =
         new(ReferenceEqualityComparer.Instance);
@@ -197,6 +231,66 @@
         set => Conversation.CanRetry = value;
     }
     private bool openingArtifact;
+    private string resumeFormat = "concise";
+    private bool includeContact = true;
+    private Guid? loadedConversation;
+    private bool? careerAgentEnabled;
+
+    private async Task<bool?> GetCareerAgentModeAsync()
+    {
+        if (careerAgentEnabled is not null)
+            return careerAgentEnabled;
+        try
+        {
+            using var client = HttpClientFactory.CreateClient("JobPilotApi");
+            careerAgentEnabled = await AgentWorkflowClient.GetCareerAgentModeAsync(client, pageLifetime.Token);
+            return careerAgentEnabled;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException)
+        {
+            if (!pageLifetime.IsCancellationRequested)
+                errorMessage = "JobPilot could not determine the Assistant mode. Check that the updated API is running and try again.";
+            return null;
+        }
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (ConversationId is not Guid id || loadedConversation == id)
+            return;
+        if (await GetCareerAgentModeAsync() is not bool enabled)
+            return;
+        loadedConversation = id;
+        Conversation.SetCareerContext(id, null);
+        try
+        {
+            using var client = HttpClientFactory.CreateClient("JobPilotApi");
+            AgentWorkflowView? latest;
+            if (enabled)
+            {
+                var context = await AgentWorkflowClient.GetCareerContextAsync(client, id, pageLifetime.Token);
+                Conversation.SetCareerContext(context is null ? null : id, context?.ListingFingerprint);
+                latest = context?.ActiveResume;
+            }
+            else
+            {
+                using var request = AgentWorkflowClient.Request(HttpMethod.Get, id, "/active-resume");
+                using var response = await client.SendAsync(request, pageLifetime.Token);
+                await response.EnsureJobPilotSuccessAsync(pageLifetime.Token);
+                latest = await response.Content.ReadFromJsonAsync<AgentWorkflowView>(pageLifetime.Token) ?? throw new JsonException();
+            }
+            if (latest?.Resume is { } saved && !messages.Any(message => message.Workflow?.Resume?.ResumeId == saved.ResumeId))
+                messages.Add(new ChatMessage("assistant", "Here is the active saved resume.", [], latest, CareerConversationId: enabled ? id : null));
+        }
+        catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException)
+        {
+            if (!pageLifetime.IsCancellationRequested)
+            {
+                errorMessage = "JobPilot could not load the active resume for this conversation.";
+                Conversation.SetCareerContext(null, null);
+            }
+        }
+    }
 
     private bool HasChatState => messages.Count > 0 || jobDescription.Length > 0 ||
         userMessage.Length > 0 || errorMessage is not null;
@@ -221,11 +315,44 @@
             return;
         }
 
+        if (careerAgentEnabled is null)
+        {
+            isSending = true;
+            try
+            {
+                if (await GetCareerAgentModeAsync() is null)
+                    return;
+            }
+            finally
+            {
+                isSending = false;
+            }
+        }
         var description = string.IsNullOrWhiteSpace(jobDescription) ? null : jobDescription.Trim();
-        var input = new AgentChatRequest(message, description);
+        var input = new AgentChatRequest(message, description, resumeFormat, includeContact);
+        if (careerAgentEnabled == true)
+        {
+            var id = Conversation.SelectCareerConversation(description);
+            var history = messages.Where(item => item.CareerConversationId == id && !string.IsNullOrWhiteSpace(item.Content)).TakeLast(8)
+                .Select(item => new CareerChatContext(item.Role, item.Content[..Math.Min(4_000, item.Content.Length)])).ToArray();
+            Conversation.LastCareerTurn = (id, Guid.NewGuid(), new CareerChatRequest(message, description, resumeFormat, includeContact, history));
+            userMessage = "";
+            messages.Add(new ChatMessage("user", message, [], CareerConversationId: id));
+            scrollPending = true;
+            await RunCareerTurn(Conversation.LastCareerTurn.Value);
+            return;
+        }
         userMessage = "";
         messages.Add(new ChatMessage("user", message, []));
         scrollPending = true;
+        Conversation.LastResumeTurn = null;
+        if (description is null && Conversation.ActiveConversationId is Guid active)
+        {
+            lastWorkflow = null;
+            Conversation.LastResumeTurn = (active, Guid.NewGuid(), input);
+            await RunResumeTurn(Conversation.LastResumeTurn.Value);
+            return;
+        }
         if (description is not null)
         {
             lastWorkflow = (Guid.NewGuid(), input);
@@ -287,7 +414,113 @@
         }
     }
 
-    private Task RetryWorkflow() => !isSending && lastWorkflow is { } workflow ? RunWorkflow(workflow) : Task.CompletedTask;
+    private Task RetryWorkflow() => isSending ? Task.CompletedTask :
+        careerAgentEnabled == true && Conversation.LastCareerTurn is { } career ? RunCareerTurn(career) :
+        Conversation.LastResumeTurn is { } turn ? RunResumeTurn(turn) :
+        lastWorkflow is { } workflow ? RunWorkflow(workflow) : Task.CompletedTask;
+
+    private async Task RunCareerTurn((Guid ConversationId, Guid Operation, CareerChatRequest Request) turn)
+    {
+        using var run = CancellationTokenSource.CreateLinkedTokenSource(pageLifetime.Token);
+        currentRun = run;
+        isSending = true;
+        canRetry = false;
+        errorMessage = null;
+        activeStage = "career_agent";
+        try
+        {
+            using var client = HttpClientFactory.CreateClient("JobPilotApi");
+            using var request = AgentWorkflowClient.Request(HttpMethod.Post, turn.ConversationId, $"/career-turns/{turn.Operation:D}");
+            request.Content = JsonContent.Create(turn.Request);
+            using var response = await client.SendAsync(request, run.Token);
+            await response.EnsureJobPilotSuccessAsync(run.Token);
+            var result = await response.Content.ReadFromJsonAsync<CareerChatResult>(run.Token) ?? throw new JsonException();
+            canRetry = result.CanRetry;
+            errorMessage = result.Error;
+            if (result.Message is not null || result.Resume is not null || result.Assessment is not null)
+            {
+                var summary = result.ResumeStatus switch
+                {
+                    "created" => "A new resume was saved.",
+                    "revised" => "A new resume version was saved.",
+                    "previously_saved" => "Here is the previously saved resume.",
+                    "persistence_failed" or "unsaved_draft" when result.Resume is not null => "The previous resume is still available.",
+                    _ when result.Assessment is not null => "The saved job assessment is available below.",
+                    _ => "Here is the result of this turn."
+                };
+                var reply = new ChatMessage("assistant", result.Message ?? summary, [],
+                    new AgentWorkflowView(result.Id, "completed", "completed", null, result.Message, result.CanRetry, null, result.Resume),
+                    result.Assessment, result.ConversationId);
+                var existing = messages.FindIndex(item => item.Workflow?.Id == result.Id);
+                if (existing < 0)
+                    messages.Add(reply);
+                else
+                    messages[existing] = reply;
+                scrollPending = true;
+            }
+            if (result.Error is null || result.Resume is not null || result.Assessment is not null)
+            {
+                loadedConversation = result.ConversationId;
+                Conversation.AcceptCareerTurn(result.ConversationId, turn.Request.JobDescription);
+                jobDescription = "";
+                Navigation.NavigateTo(Navigation.GetUriWithQueryParameter("conversation", result.ConversationId), replace: true);
+            }
+            if (result.Document is { Length: > 0 } bytes)
+                await ResumeWorkflow.DownloadDocumentAsync(bytes, run.Token);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or JsonException or JSException)
+        {
+            if (!pageLifetime.IsCancellationRequested)
+            {
+                canRetry = true;
+                errorMessage = ex is HttpRequestException { StatusCode: not null } ? ex.Message :
+                    "JobPilot could not confirm the result. You can retry the same request.";
+            }
+        }
+        finally
+        {
+            currentRun = null;
+            isSending = false;
+        }
+    }
+
+    private async Task RunResumeTurn((Guid ConversationId, Guid Operation, AgentChatRequest Request) turn)
+    {
+        using var run = CancellationTokenSource.CreateLinkedTokenSource(pageLifetime.Token);
+        currentRun = run;
+        isSending = true;
+        canRetry = false;
+        errorMessage = null;
+        activeStage = "revising_resume";
+        try
+        {
+            using var client = HttpClientFactory.CreateClient("JobPilotApi");
+            using var request = AgentWorkflowClient.Request(HttpMethod.Post, turn.ConversationId, $"/turns/{turn.Operation:D}");
+            request.Content = JsonContent.Create(turn.Request);
+            using var response = await client.SendAsync(request, run.Token);
+            await response.EnsureJobPilotSuccessAsync(run.Token);
+            var result = await response.Content.ReadFromJsonAsync<AgentWorkflowView>(run.Token) ?? throw new JsonException();
+            canRetry = result.CanRetry;
+            errorMessage = result.Error;
+            if (result.Message is not null)
+                messages.Add(new ChatMessage("assistant", result.Message, [], result));
+            scrollPending = true;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or JsonException)
+        {
+            if (!pageLifetime.IsCancellationRequested)
+            {
+                canRetry = true;
+                errorMessage = ex is HttpRequestException { StatusCode: not null } ? ex.Message :
+                    "JobPilot could not confirm the resume action. You can retry the same request.";
+            }
+        }
+        finally
+        {
+            currentRun = null;
+            isSending = false;
+        }
+    }
 
     private async Task RunWorkflow((Guid Id, AgentChatRequest Request) workflow)
     {
@@ -320,6 +553,13 @@
                 else
                     messages[existing] = reply;
                 scrollPending = true;
+            }
+            if (result.Resume?.ConversationId is Guid id)
+            {
+                Conversation.ActiveConversationId = id;
+                loadedConversation = id;
+                jobDescription = "";
+                Navigation.NavigateTo(Navigation.GetUriWithQueryParameter("conversation", id), replace: true);
             }
         }
         catch (OperationCanceledException)
@@ -388,11 +628,14 @@
             using var request = AgentWorkflowClient.Request(HttpMethod.Get, summary.ResumeId, "/resume");
             using var response = await client.SendAsync(request, pageLifetime.Token);
             await response.EnsureJobPilotSuccessAsync(pageLifetime.Token);
-            var artifact = await response.Content.ReadFromJsonAsync<ResumeArtifact>(pageLifetime.Token) ?? throw new JsonException();
+            var artifact = await response.Content.ReadFromJsonAsync<AgentResumeArtifact>(pageLifetime.Token) ?? throw new JsonException();
             if (download)
                 await ResumeWorkflow.DownloadAsync(client, artifact.Resume, pageLifetime.Token);
             else
-                OpenResume(artifact.Resume, artifact.JobDescription);
+            {
+                ResumeDraftState.Open(artifact.Resume, artifact.JobDescription, artifact.ConversationId, artifact.ResumeId, artifact.JobApplicationId);
+                Navigation.NavigateTo($"ai-assistant/resume?resume={artifact.ResumeId:D}");
+            }
         }
         catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException or JSException)
         {
@@ -405,8 +648,6 @@
         }
     }
 
-    private sealed record ResumeArtifact(GeneratedResume Resume, string? JobDescription);
-
     private void ClearChat()
     {
         if (isSending)
@@ -415,10 +656,15 @@
         messages.Clear();
         resumeResults.Clear();
         lastWorkflow = null;
+        Conversation.LastResumeTurn = null;
+        Conversation.LastCareerTurn = null;
+        Conversation.SetCareerContext(null, null);
+        loadedConversation = null;
         canRetry = false;
         jobDescription = "";
         userMessage = "";
         errorMessage = null;
+        Navigation.NavigateTo("ai-assistant", replace: true);
     }
 
     private void OpenResume(GeneratedResume resume, string? description)

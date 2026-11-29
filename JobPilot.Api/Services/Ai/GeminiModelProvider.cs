@@ -52,6 +52,7 @@ internal sealed class GeminiModelProvider(Client client, string model) : IAiMode
         {
             cancellationToken.ThrowIfCancellationRequested();
             var reply = await client.Models.GenerateContentAsync(model, MapHistory(request.History), config, cancellationToken);
+            AiTurnMetrics.Record(reply.UsageMetadata?.PromptTokenCount, reply.UsageMetadata?.CandidatesTokenCount);
             return MapReply(reply);
         }
         catch (ApiException ex)

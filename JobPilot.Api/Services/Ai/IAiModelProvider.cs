@@ -15,7 +15,10 @@ public sealed record AiRequest(
     double? Temperature = null,
     int? MaxOutputTokens = null,
     AiOperation Operation = AiOperation.Default,
-    SemanticRequestInfo? SemanticBatch = null);
+    SemanticRequestInfo? SemanticBatch = null)
+{
+    internal bool EnforceOutputLimit { get; init; }
+}
 
 public sealed record SemanticRequestInfo(int Number, int Total, int RequirementCount, int EvidenceCount, int Retry, int PromptCharacters);
 

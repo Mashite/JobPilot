@@ -133,7 +133,13 @@ Apply the additive `AddJobMatchReviews` migration with `dotnet ef database updat
 
 Apply the additive `AddCandidateIntelligence` migration before using this page. Job analysis shows both weighted requirement coverage and equally weighted competency-area coverage. Each option in an explicit alternative stays visible. A valid Master CV and job listing allow resume drafting even when analysis is provisional or some requirements are missing.
 
-Apply the additive `AddAgentWorkflows` migration before running a chat workflow with a job listing. Paste a listing and ask the assistant to analyze it, or ask for analysis and a CV. The assistant saves analysis before drafting and stores the completed draft privately so you can open it in Resume Editor or export DOCX. Attaching it as a saved application resume remains an explicit action. **Retry unfinished step** reuses the recorded intent and completed analysis.
+Apply the additive `AddAgentWorkflows` and `AddConversationResumeVersions` migrations with `dotnet ef database update --project JobPilot.Api`. Paste a listing and ask the assistant to analyze it and create a resume. The assistant saves the analysis and stores the resume as version 1. The conversation URL reopens the latest saved version.
+
+Concise is the default format and targets 350–500 words. Standard targets 600–850 words and Detailed targets 900–1,200. Word count is a content budget. The selected job evidence, saved contact preferences, and full employment chronology shape the output.
+
+Ask the assistant to emphasize relevant work, rewrite only the summary, change the length, or restore an earlier version. Revisions reuse the saved listing and analysis. Each successful content change creates a new version. Restoring an earlier version copies its content into a new version and keeps the intervening history.
+
+Open **Edit Resume** to make manual changes, save, or export DOCX. Save from the editor before requesting another AI revision. You can link an existing application or explicitly create one from the editor. Versions saved after linking are also available in that application's resume history. **Retry unfinished step** retries the pending operation.
 
 OpenAI retries a step once when its response reports `max_output_tokens`, subject to the `AI:OpenAI:TokenRetryLimit` and application ceiling. Set per-step reasoning effort under `AI:OpenAI:ReasoningEffort`. For GPT-6 Luna, semantic matching defaults to `low` and the other steps default to `none`. Use `AI:OpenAI:ModelOutputLimit` to configure the documented ceiling when selecting another model. Logs include the stage, response ID, incomplete reason and token counts without prompt or CV contents.
 

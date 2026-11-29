@@ -3,6 +3,10 @@ namespace JobPilot.Api.Data.Entities;
 public sealed class AgentWorkflowRecord
 {
     public Guid Id { get; set; }
+    public Guid? ConversationId { get; set; }
+    public int? ResumeVersion { get; set; }
+    public int? JobApplicationId { get; set; }
+    public string? Employer { get; set; }
     public string InputHash { get; set; } = "";
     public string JobDescription { get; set; } = "";
     public string? Intent { get; set; }

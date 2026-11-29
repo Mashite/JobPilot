@@ -56,7 +56,7 @@ public sealed class JobResumeWorkflowTests : IDisposable
         var reviewState = new SkillReviewState(["Docker", "AWS"]);
         Assert.True(reviewState.Stage("Docker"));
         Assert.True(reviewState.Stage("AWS"));
-        reviewState.SetEvidence("Docker", "Verified bullet");
+        reviewState.SetEvidence("Docker", "Maintained internal tools and improved build reliability.");
         reviewState.SetEvidence("AWS", "Unsupported review note");
         reviewState.Confirm();
         reviewState.AcceptSavedMatches(["Docker"]);
@@ -70,12 +70,11 @@ public sealed class JobResumeWorkflowTests : IDisposable
         var draft = (await generated.Content.ReadFromJsonAsync<GeneratedResume>())!;
         Assert.Equal(["Docker", "C#"], draft.TechnicalSkills);
         Assert.Equal("Example Company", Assert.Single(draft.Experiences).Company);
-        Assert.Equal(["Verified project"], draft.Projects);
+        Assert.Empty(draft.Projects);
         Assert.Contains("Verified certification", Assert.Single(draft.Certifications));
-        Assert.Contains("verifiedReviewSkills", ai.ResumePrompt);
         using var generatorInput = JsonDocument.Parse(ai.ResumePrompt);
-        Assert.Equal("Docker", Assert.Single(generatorInput.RootElement.GetProperty("verifiedReviewSkills").EnumerateArray()).GetString());
-        Assert.Equal(0, Assert.Single(generatorInput.RootElement.GetProperty("verifiedExperienceIndices").EnumerateArray()).GetInt32());
+        Assert.Equal("Docker", generatorInput.RootElement.GetProperty("skillChoices")[0].GetString());
+        Assert.Equal(0, generatorInput.RootElement.GetProperty("primaryRole").GetInt32());
         Assert.DoesNotContain("Unsupported review note", ai.ResumePrompt);
 
         var workflowDraft = new JobResumeDraft();
@@ -174,7 +173,7 @@ public sealed class JobResumeWorkflowTests : IDisposable
             Experiences = [new()
             {
                 Company = "Example Company", Position = "Developer", StartDate = "2020", EndDate = "Present",
-                Responsibilities = ["Verified bullet"]
+                Responsibilities = ["Maintained internal tools and improved build reliability."]
             }]
         }, JsonSerializerOptions.Web));
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions { ContentRootPath = directory.FullName });
@@ -238,9 +237,7 @@ public sealed class JobResumeWorkflowTests : IDisposable
                     """, []));
             }
             ResumePrompt = Assert.IsType<AiUserMessage>(Assert.Single(request.History)).Text;
-            return Task.FromResult(new AiAssistantMessage("""
-                {"selectedSkills":["C#","AWS"],"selectedExperienceIndices":[99]}
-                """, []));
+            return Task.FromResult(ResumeTestReply.For(request, "Docker", "C#", "AWS"));
         }
     }
 

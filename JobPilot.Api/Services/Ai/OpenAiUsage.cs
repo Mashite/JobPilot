@@ -33,6 +33,10 @@ internal sealed class OpenAiUsage(IConfiguration configuration)
         }
     }
 
+    public decimal? Estimate(int? input, int? output) =>
+        inputPrice is { } inputRate && outputPrice is { } outputRate && input.HasValue && output.HasValue
+            ? (input.Value * inputRate + output.Value * outputRate) / 1_000_000 : null;
+
     private static decimal? ReadPrice(string? value) =>
         decimal.TryParse(value, System.Globalization.NumberStyles.Number, System.Globalization.CultureInfo.InvariantCulture,
             out var price) && price >= 0 ? price : null;

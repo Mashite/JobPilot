@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace JobPilot.Web.Models.Agent;
 
-public sealed record AgentChatRequest(string Message, string? JobDescription = null);
+public sealed record AgentChatRequest(string Message, string? JobDescription = null, string? ResumeFormat = null, bool IncludeContact = true);
 
 public sealed record AgentChatResponse(
     [property: JsonRequired] string Message,
@@ -13,7 +13,16 @@ public sealed record AgentToolResult(
     [property: JsonRequired] string ToolName,
     [property: JsonRequired] JsonElement Result);
 
-public sealed record ChatMessage(string Role, string Content, List<AgentToolResult> Tools, AgentWorkflowView? Workflow = null);
+public sealed record ChatMessage(string Role, string Content, List<AgentToolResult> Tools, AgentWorkflowView? Workflow = null,
+    CareerAssessmentView? Assessment = null, Guid? CareerConversationId = null);
+public sealed record CareerAssessmentView(string RoleTitle, string Overview, IReadOnlyList<CareerQualificationView> Qualifications);
+public sealed record CareerQualificationView(string Requirement, string Importance, string Group, string Status, string Explanation);
+internal sealed record CareerChatContext(string Role, string Text);
+internal sealed record CareerChatRequest(string Message, string? JobDescription, string? ResumeFormat, bool IncludeContact,
+    CareerChatContext[] History);
+internal sealed record CareerChatResult(Guid Id, Guid ConversationId, string? Message, string? Error, bool CanRetry,
+    AgentResumeSummary? Resume, CareerAssessmentView? Assessment, byte[]? Document, string? ResumeStatus);
+internal sealed record CareerConversationContext(string? ListingFingerprint, AgentWorkflowView? ActiveResume);
 
 public sealed record AgentWorkflowView(Guid Id, string Stage, string State, string? Error, string? Message, bool CanRetry,
     AgentAnalysisSummary? Analysis, AgentResumeSummary? Resume)
@@ -38,7 +47,9 @@ public sealed record AgentWorkflowView(Guid Id, string Stage, string State, stri
         "saving_analysis" => "Saving job analysis",
         "generating_resume" => "Generating tailored resume",
         "saving_resume" => "Saving resume draft",
+        "revising_resume" => "Updating resume",
         "final_response" => "Preparing the response",
+        "career_agent" => "Working on your request",
         "completed" => "Completed",
         _ => "Waiting for the AI provider"
     };
@@ -49,4 +60,9 @@ public sealed record AgentAnalysisSummary(Guid AnalysisId, int MatchScore, strin
     int MissingRequirements, string Summary, bool IsScoreProvisional = false, int PendingRequirements = 0,
     IReadOnlyList<string>? StrongestAreas = null, IReadOnlyList<string>? GapHighlights = null);
 
-public sealed record AgentResumeSummary(Guid ResumeId, string Status, string Summary, string EditorPath);
+public sealed record AgentResumeSummary(Guid ResumeId, string Status, string Summary, string EditorPath,
+    string? Format = null, string? TargetJobTitle = null, int? WordCount = null, int Version = 1,
+    string? Employer = null, Guid? ConversationId = null, int? ApplicationId = null);
+
+internal sealed record AgentResumeArtifact(JobPilot.Web.Models.GeneratedResume Resume, string? JobDescription,
+    Guid ConversationId, Guid ResumeId, int? JobApplicationId);

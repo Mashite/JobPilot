@@ -38,13 +38,15 @@ internal sealed class OpenAiModelProvider(
             ? Math.Min(settings.MaxOutputTokens, requestedSemanticLimit)
             : settings.TokenLimits?.GetValueOrDefault(request.Operation) ??
             Math.Min(settings.MaxOutputTokens, request.MaxOutputTokens ?? settings.MaxOutputTokens);
+        if (request.EnforceOutputLimit && request.MaxOutputTokens is int budgetedLimit)
+            limit = Math.Min(limit, budgetedLimit);
         try
         {
             try
             {
                 return await SendAsync(request, limit, false, deadline.Token);
             }
-            catch (AiProviderException ex) when (request.SemanticBatch is null && ex.DiagnosticCode == "max_output_tokens" &&
+            catch (AiProviderException ex) when (!request.EnforceOutputLimit && request.SemanticBatch is null && ex.DiagnosticCode == "max_output_tokens" &&
                 settings.RetryLimit is { } retryLimit && retryLimit > limit)
             {
                 return await SendAsync(request, Math.Min(retryLimit, limit * 2), true, deadline.Token);
@@ -66,7 +68,7 @@ internal sealed class OpenAiModelProvider(
             var started = Stopwatch.GetTimestamp();
             string outcome = "failed";
             int? upstreamStatus = null;
-            int? inputTokens = null, outputTokens = null, totalTokens = null, reasoningTokens = null, responseLimit = null, responseBytes = null;
+            int? inputTokens = null, cachedInputTokens = null, outputTokens = null, totalTokens = null, reasoningTokens = null, responseLimit = null, responseBytes = null;
             string? responseId = null, responseModel = null, responseStatus = null, incompleteReason = null;
             TimeSpan delay;
             try
@@ -95,6 +97,8 @@ internal sealed class OpenAiModelProvider(
                         inputTokens = ReadTokenCount(usage, "input_tokens");
                         outputTokens = ReadTokenCount(usage, "output_tokens");
                         totalTokens = ReadTokenCount(usage, "total_tokens");
+                        if (usage.TryGetProperty("input_tokens_details", out var inputDetails) && inputDetails.ValueKind == JsonValueKind.Object)
+                            cachedInputTokens = ReadTokenCount(inputDetails, "cached_tokens");
                         if (usage.TryGetProperty("output_tokens_details", out var outputDetails) && outputDetails.ValueKind == JsonValueKind.Object)
                             reasoningTokens = ReadTokenCount(outputDetails, "reasoning_tokens");
                     }
@@ -145,6 +149,10 @@ internal sealed class OpenAiModelProvider(
                 var elapsed = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
                 var isTokenRetry = tokenRetry || request.SemanticBatch?.Retry > 0;
                 usageMetrics?.Record(inputTokens, outputTokens, elapsed, reasoningTokens, isTokenRetry);
+                AiTurnMetrics.Record(inputTokens, outputTokens, tokenRetry || attempt > 1, cachedInputTokens, reasoningTokens);
+                if (AiTurnMetrics.CurrentRequest is { } turn)
+                    logger.LogInformation("Career OpenAI transport {OperationId} request {RequestSequence} attempt {Attempt} status {Status} duration {DurationMs} input {InputTokens} output {OutputTokens} cached input {CachedInputTokens} reasoning {ReasoningTokens}",
+                        turn.OperationId, turn.Sequence, attempt, outcome, elapsed, inputTokens, outputTokens, cachedInputTokens, reasoningTokens);
                 var tool = request.Operation switch
                 {
                     AiOperation.JobAnalysis or AiOperation.SemanticMatching => "analyze_job",
@@ -152,12 +160,12 @@ internal sealed class OpenAiModelProvider(
                     _ => null
                 };
                 logger.LogInformation(
-                    "OpenAI request {Model} attempt {Attempt} outcome {Outcome} upstream HTTP {UpstreamStatus} elapsed {ElapsedMs} ms input tokens {InputTokens} output tokens {OutputTokens} total tokens {TotalTokens} response {ResponseId} actual model {ResponseModel} status {ResponseStatus} incomplete reason {IncompleteReason} output limit {OutputLimit} response limit {ResponseLimit} reasoning tokens {ReasoningTokens} stage {Stage} tool {Tool} token retry {TokenRetry} reasoning effort {ReasoningEffort} semantic batch {BatchNumber}/{BatchTotal} requirements {RequirementCount} evidence records {EvidenceCount} batch retry {BatchRetry} prompt characters {PromptCharacters} response bytes {ResponseBytes}",
+                    "OpenAI request {Model} attempt {Attempt} outcome {Outcome} upstream HTTP {UpstreamStatus} elapsed {ElapsedMs} ms input tokens {InputTokens} output tokens {OutputTokens} total tokens {TotalTokens} response {ResponseId} actual model {ResponseModel} status {ResponseStatus} incomplete reason {IncompleteReason} output limit {OutputLimit} response limit {ResponseLimit} reasoning tokens {ReasoningTokens} stage {Stage} tool {Tool} token retry {TokenRetry} reasoning effort {ReasoningEffort} semantic batch {BatchNumber}/{BatchTotal} requirements {RequirementCount} evidence records {EvidenceCount} batch retry {BatchRetry} prompt characters {PromptCharacters} response bytes {ResponseBytes} estimated USD {EstimatedUsd}",
                     settings.Model, attempt, outcome, upstreamStatus, elapsed, inputTokens, outputTokens, totalTokens,
                     responseId, responseModel, responseStatus, incompleteReason, limit, responseLimit, reasoningTokens,
                     request.Operation, tool, isTokenRetry, effort, request.SemanticBatch?.Number, request.SemanticBatch?.Total,
                     request.SemanticBatch?.RequirementCount, request.SemanticBatch?.EvidenceCount, request.SemanticBatch?.Retry,
-                    request.SemanticBatch?.PromptCharacters, responseBytes);
+                    request.SemanticBatch?.PromptCharacters, responseBytes, usageMetrics?.Estimate(inputTokens, outputTokens));
             }
 
             await Task.Delay(delay, cancellationToken);

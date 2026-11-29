@@ -3,14 +3,20 @@
 @implements IDisposable
 
 @using JobPilot.Web.Components.Resume
+@using JobPilot.Web.Models
+@using JobPilot.Web.Models.Agent
+@using System.Text.Json
 @inject AgentResumeDraftState DraftState
 @inject ResumeWorkflow ResumeWorkflow
 @inject IHttpClientFactory HttpClientFactory
+@inject IJSRuntime JS
+@inject NavigationManager Navigation
 
 <PageTitle>Resume Draft - JobPilot</PageTitle>
+<NavigationLock ConfirmExternalNavigation="@hasChanges" OnBeforeInternalNavigation="ConfirmNavigationAsync" />
 
 <div class="page-stack">
-    <div><a href="ai-assistant"><span aria-hidden="true">←</span> AI Assistant</a></div>
+    <div><a href="@AssistantPath"><span aria-hidden="true">←</span> AI Assistant</a></div>
     <header>
         <h2>AI-generated resume draft</h2>
         @if (SelectedApplication is { } application)
@@ -19,7 +25,15 @@
         }
     </header>
 
-    @if (draft is not { } current)
+    @if (loadingDraft)
+    {
+        <p role="status">Loading saved resume…</p>
+    }
+    else if (draftLoadError is not null)
+    {
+        <div class="alert alert-danger" role="alert">@draftLoadError</div>
+    }
+    else if (draft is not { } current)
     {
         <div class="alert alert-info">Open a generated resume from AI Assistant to start editing.</div>
     }
@@ -34,13 +48,15 @@
         }
 
         <fieldset disabled="@IsBusy">
-            <ResumeEditor Resume="current.Resume" ResumeChanged="ClearFeedback" @ref="resumeEditor" />
+            <ResumeEditor Resume="current.Resume" ResumeChanged="MarkChanged" @ref="resumeEditor" />
         </fieldset>
 
         <section class="card card-body page-stack" aria-labelledby="draft-actions-heading">
             <div>
                 <h3 id="draft-actions-heading">Save or export</h3>
-                <p class="text-muted">Choose an application to save this draft. You can download it at any time.</p>
+                <p class="text-muted">@(current.ConversationId.HasValue
+                    ? "Save your edits to this conversation. You can also link an application."
+                    : "Choose an application to save this draft. You can download it at any time.")</p>
             </div>
 
             @if (isLoadingApplications)
@@ -61,8 +77,8 @@
             {
                 <div>
                     <label class="form-label" for="resume-application">Application</label>
-                    <select id="resume-application" class="form-select" disabled="@IsBusy"
-                            @bind="current.ApplicationId" @bind:after="ClearFeedback">
+                    <select id="resume-application" class="form-select"
+                            @bind="current.ApplicationId" @bind:after="MarkChanged" disabled="@(IsBusy || linkedApplicationId.HasValue)">
                         <option value="">Choose an application</option>
                         @foreach (var item in applications)
                         {
@@ -72,7 +88,7 @@
                 </div>
             }
 
-            @if (!isLoadingApplications && applicationLoadError is null && current.CreatedApplicationId is null)
+            @if (!isLoadingApplications && applicationLoadError is null && current.CreatedApplicationId is null && linkedApplicationId is null)
             {
                 <details>
                     <summary>Create a new application</summary>
@@ -100,7 +116,8 @@
             }
 
             <div class="actions">
-                <button type="button" class="btn btn-primary" disabled="@(IsBusy || SelectedApplication is null)"
+                <button type="button" class="btn btn-primary"
+                        disabled="@(IsBusy || current.ConversationId is null && SelectedApplication is null)"
                         @onclick="SaveResumeAsync">Save Resume</button>
                 <button type="button" class="btn btn-outline-primary" disabled="@IsBusy"
                         @onclick="DownloadResumeAsync">Download Word</button>
@@ -110,6 +127,7 @@
                 }
             </div>
             <div class="actions" role="status">
+                @if (hasChanges) { <span class="text-muted">Unsaved changes</span> }
                 @if (pendingOperation is not null)
                 {
                     <span class="ui-spinner" aria-hidden="true"></span> @pendingOperation
@@ -128,6 +146,7 @@
 </div>
 
 @code {
+    [SupplyParameterFromQuery(Name = "resume")] public Guid? ResumeId { get; set; }
     private readonly CancellationTokenSource pageLifetime = new();
     private AgentResumeDraft? draft;
     private ResumeEditor? resumeEditor;
@@ -141,16 +160,49 @@
     private string jobTitle = "";
     private string companyName = "";
     private string jobDescription = "";
+    private bool hasChanges;
+    private bool loadingDraft;
+    private string? draftLoadError;
+    private Guid? saveOperation;
+    private int? linkedApplicationId;
 
     private bool IsBusy => pendingOperation is not null;
     private ApplicationOption? SelectedApplication => applications.Find(application => application.Id == draft?.ApplicationId);
 
+    private string AssistantPath => draft?.ConversationId is Guid id ? $"ai-assistant?conversation={id:D}" : "ai-assistant";
+
     protected override async Task OnInitializedAsync()
     {
         draft = DraftState.Current;
+        if (ResumeId is Guid persistedId && draft?.ResumeId != persistedId)
+        {
+            loadingDraft = true;
+            draft = null;
+            try
+            {
+                using var client = HttpClientFactory.CreateClient("JobPilotApi");
+                using var request = AgentWorkflowClient.Request(HttpMethod.Get, persistedId, "/resume");
+                using var response = await client.SendAsync(request, pageLifetime.Token);
+                await response.EnsureJobPilotSuccessAsync(pageLifetime.Token);
+                var artifact = await response.Content.ReadFromJsonAsync<AgentResumeArtifact>(pageLifetime.Token) ?? throw new JsonException();
+                DraftState.Open(artifact.Resume, artifact.JobDescription, artifact.ConversationId, artifact.ResumeId, artifact.JobApplicationId);
+                draft = DraftState.Current;
+            }
+            catch (Exception ex) when (ex is HttpRequestException or JsonException or OperationCanceledException)
+            {
+                draftLoadError = "Could not open the saved resume version. Return to AI Assistant and try again.";
+            }
+            finally
+            {
+                loadingDraft = false;
+            }
+        }
         if (draft is not null)
         {
             jobDescription = draft.JobDescription;
+            jobTitle = draft.Resume.TargetJobTitle ?? "";
+            companyName = draft.Resume.TargetEmployer ?? "";
+            linkedApplicationId = draft.ApplicationId;
             await LoadApplicationsAsync();
         }
     }
@@ -208,13 +260,15 @@
 
                 current.CreatedApplicationId = current.ApplicationId = application.Id;
                 applications.Insert(0, application);
+                MarkChanged();
                 successMessage = "Application created. Select Save Resume to attach this draft.";
             });
     }
 
     private async Task SaveResumeAsync()
     {
-        if (IsBusy || draft is not { } current || SelectedApplication is not { } application ||
+        if (IsBusy || draft is not { } current ||
+            (current.ConversationId is null && SelectedApplication is null) ||
             !await ValidateResumeNameAsync(current))
         {
             return;
@@ -222,9 +276,30 @@
 
         await ExecuteAsync("Saving resume…", "Could not save the resume.", async (client, cancellationToken) =>
         {
-            await ResumeWorkflow.SaveAsync(client, application.Id, current.Resume, cancellationToken);
-            savedApplicationId = application.Id;
-            successMessage = $"Resume saved to {application.JobTitle} at {application.CompanyName}.";
+            if (current.ConversationId is Guid conversation && current.ResumeId is Guid resumeId)
+            {
+                var operation = saveOperation ??= Guid.NewGuid();
+                using var request = AgentWorkflowClient.Request(HttpMethod.Post, conversation, $"/resume/versions/{operation:D}");
+                request.Content = JsonContent.Create(new { ResumeId = resumeId, current.Resume, current.ApplicationId });
+                using var response = await client.SendAsync(request, cancellationToken);
+                await response.EnsureJobPilotSuccessAsync(cancellationToken);
+                var result = await response.Content.ReadFromJsonAsync<AgentWorkflowView>(cancellationToken) ?? throw new JsonException();
+                if (result.Resume is not { } saved)
+                    throw new InvalidOperationException(result.Error ?? "The saved version could not be confirmed.");
+                current.ResumeId = saved.ResumeId;
+                linkedApplicationId = savedApplicationId = saved.ApplicationId;
+                hasChanges = false;
+                saveOperation = null;
+                successMessage = $"Resume version {saved.Version} saved.";
+                Navigation.NavigateTo(Navigation.GetUriWithQueryParameter("resume", saved.ResumeId), replace: true);
+            }
+            else if (SelectedApplication is { } application)
+            {
+                await ResumeWorkflow.SaveAsync(client, application.Id, current.Resume, cancellationToken);
+                hasChanges = false;
+                savedApplicationId = application.Id;
+                successMessage = $"Resume saved to {application.JobTitle} at {application.CompanyName}.";
+            }
         });
     }
 
@@ -276,6 +351,19 @@
     {
         errorMessage = successMessage = null;
         savedApplicationId = null;
+    }
+
+    private void MarkChanged()
+    {
+        ClearFeedback();
+        hasChanges = true;
+        saveOperation = null;
+    }
+
+    private async Task ConfirmNavigationAsync(LocationChangingContext context)
+    {
+        if (hasChanges && !await JS.InvokeAsync<bool>("confirm", "You have unsaved resume changes. Leave the editor?"))
+            context.PreventNavigation();
     }
 
     public void Dispose()

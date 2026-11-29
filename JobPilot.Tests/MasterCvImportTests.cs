@@ -189,7 +189,7 @@ public sealed class MasterCvImportTests
             "C# software engineer AWS", saved, includeAllExperiences: true);
         Assert.Equal(["C#"], resume.TechnicalSkills);
         Assert.Equal(2, resume.Experiences.Count);
-        Assert.Contains("Builds manufacturing applications.", resume.ProfessionalSummary);
+        Assert.NotEqual(saved.Summary, resume.ProfessionalSummary);
         Assert.DoesNotContain("Synthetic Person", ai.Prompt);
         Assert.DoesNotContain("Synthetic Works", ai.Prompt);
 
@@ -331,7 +331,7 @@ public sealed class MasterCvImportTests
         public Task<AiAssistantMessage> GenerateAsync(AiRequest request, CancellationToken cancellationToken = default)
         {
             Prompt = Assert.IsType<AiUserMessage>(Assert.Single(request.History)).Text;
-            return Task.FromResult(new AiAssistantMessage("""{"selectedSkills":["C#","AWS"],"selectedExperienceIndices":[0]}""", []));
+            return Task.FromResult(ResumeTestReply.For(request, "C#", "AWS"));
         }
     }
 

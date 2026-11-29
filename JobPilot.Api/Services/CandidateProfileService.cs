@@ -205,7 +205,7 @@ public class CandidateProfileService(IWebHostEnvironment environment, IConfigura
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
-            return new(new CandidateProfile(), "\"empty-profile\"");
+            return new(new CandidateProfile(), "\"empty-profile\"") { Exists = false };
         }
     }
 
@@ -295,4 +295,7 @@ public class CandidateProfileService(IWebHostEnvironment environment, IConfigura
         string.Join(" · ", values.Where(value => !string.IsNullOrWhiteSpace(value)));
 }
 
-public sealed record CandidateProfileSnapshot(CandidateProfile Profile, string Version);
+public sealed record CandidateProfileSnapshot(CandidateProfile Profile, string Version)
+{
+    internal bool Exists { get; init; } = true;
+}

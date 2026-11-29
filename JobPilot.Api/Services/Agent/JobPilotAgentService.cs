@@ -83,7 +83,7 @@ public sealed class JobPilotAgentService(IAiModelProvider provider, IHttpClientF
                 else
                 {
                     // Use the user-supplied description. Model-generated arguments do not control business actions.
-                    result = await ExecuteToolAsync(endpoint, jobDescription, cancellationToken);
+                    result = await ExecuteToolAsync(endpoint, jobDescription, request, cancellationToken);
                     executedTools.Add(new(call.Name, result));
                 }
 
@@ -122,12 +122,13 @@ public sealed class JobPilotAgentService(IAiModelProvider provider, IHttpClientF
         description.ValueKind == JsonValueKind.String &&
         !string.IsNullOrWhiteSpace(description.GetString());
 
-    private async Task<JsonElement> ExecuteToolAsync(string endpoint, string jobDescription, CancellationToken cancellationToken)
+    private async Task<JsonElement> ExecuteToolAsync(string endpoint, string jobDescription, AgentRequest request, CancellationToken cancellationToken)
     {
         try
         {
             using var client = clients.CreateClient("JobPilotInternalApi");
-            using var response = await client.PostAsJsonAsync(endpoint, new { jobDescription }, cancellationToken);
+            using var response = await client.PostAsJsonAsync(endpoint,
+                new { jobDescription, request.ResumeFormat, request.IncludeContact }, cancellationToken);
             if (!response.IsSuccessStatusCode)
             {
                 if (response.Content.Headers.ContentType?.MediaType == "application/problem+json")

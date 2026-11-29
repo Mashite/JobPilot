@@ -6,6 +6,7 @@ using JobPilot.Api.Data.Entities;
 using JobPilot.Api.Endpoints;
 using JobPilot.Api.Models;
 using JobPilot.Api.Models.Agent;
+using JobPilot.Api.Models.Resume;
 using JobPilot.Api.Services;
 using JobPilot.Api.Services.Agent;
 using JobPilot.Api.Services.Ai;
@@ -152,6 +153,87 @@ public sealed class AgentWorkflowTests
         var draftWithoutAnalysis = (await noAnalysis.Content.ReadFromJsonAsync<AgentWorkflowView>())!;
         Assert.True(draftWithoutAnalysis.Analysis!.IsScoreProvisional);
         Assert.NotNull(draftWithoutAnalysis.Resume);
+
+        await ExerciseResumeConversation(client, endpoint, database, provider, completed.Resume);
+    }
+
+    private static async Task ExerciseResumeConversation(HttpClient client, string endpoint,
+        JobPilotDbContext database, WorkflowProvider provider, AgentResumeSummary initial)
+    {
+        var operationsBefore = provider.Operations.Count;
+        var application = new JobApplication { JobTitle = "Developer", CompanyName = "Example Plant", JobDescription = "Developer listing asking for C#." };
+        database.JobApplications.Add(application);
+        await database.SaveChangesAsync();
+
+        Assert.Equal(1, initial.Version);
+        Assert.Equal(initial.ResumeId, initial.ConversationId);
+        var original = await ReadResume(initial);
+        original.FullName = "Manually Edited Engineer";
+        original.Email = "editor@example.test";
+        original.Experiences[0].Highlights.Add("Reviewed deployment steps with the operations team.");
+        var saveUrl = endpoint + $"/resume/versions/{Guid.NewGuid():D}";
+        var manualRequest = new ManualResumeVersion(initial.ResumeId, original, application.Id);
+        var manual = (await Post(saveUrl, manualRequest)).Resume!;
+        Assert.Equal(2, manual.Version);
+        Assert.Equal(application.Id, manual.ApplicationId);
+        Assert.Equal("Example Plant", manual.Employer);
+        Assert.Equal(manual.ResumeId, (await Post(saveUrl, manualRequest)).Resume!.ResumeId);
+        Assert.Equal(manual.ResumeId, (await client.GetFromJsonAsync<AgentWorkflowView>(endpoint + "/active-resume"))!.Resume!.ResumeId);
+        var conflict = await Post(endpoint + $"/resume/versions/{Guid.NewGuid():D}", manualRequest);
+        Assert.Equal("failed", conflict.State);
+        Assert.Contains("newer version", conflict.Error);
+
+        var revisionUrl = endpoint + $"/turns/{Guid.NewGuid():D}";
+        var instruction = new AgentRequest("Rewrite only the professional summary.");
+        provider.RevisionFailure = true;
+        var failure = await Post(revisionUrl, instruction);
+        Assert.Equal("failed", failure.State);
+        Assert.True(failure.CanRetry);
+        Assert.Equal(2, (await client.GetFromJsonAsync<AgentWorkflowView>(endpoint + "/active-resume"))!.Resume!.Version);
+        provider.RevisionFailure = false;
+        var revised = (await Post(revisionUrl, instruction)).Resume!;
+        Assert.Equal(3, revised.Version);
+        var callsAfterRevision = provider.Operations.Count;
+        Assert.Equal(revised.ResumeId, (await Post(revisionUrl, instruction)).Resume!.ResumeId);
+        Assert.Equal(callsAfterRevision, provider.Operations.Count);
+        var versionThree = await ReadResume(revised);
+        Assert.Contains("coordinated software delivery", versionThree.ProfessionalSummary);
+        Assert.Equal(original.FullName, versionThree.FullName);
+        Assert.Equal(original.Email, versionThree.Email);
+        Assert.Equal(original.Experiences[0].Highlights, versionThree.Experiences[0].Highlights);
+        Assert.Equal(original.TechnicalSkills, versionThree.TechnicalSkills);
+
+        var longer = (await Post(endpoint + $"/turns/{Guid.NewGuid():D}", new AgentRequest("Make it a two-page resume."))).Resume!;
+        Assert.Equal("standard", longer.Format);
+        Assert.Equal(4, longer.Version);
+        Assert.DoesNotContain("Invented", (await ReadResume(longer)).TechnicalSkills);
+        var restored = (await Post(endpoint + $"/turns/{Guid.NewGuid():D}", new AgentRequest("Restore the previous version."))).Resume!;
+        Assert.Equal(5, restored.Version);
+        Assert.Equal(versionThree.ProfessionalSummary, (await ReadResume(restored)).ProfessionalSummary);
+        Assert.Equal(revised.Format, restored.Format);
+        Assert.DoesNotContain(AiOperation.JobAnalysis, provider.Operations.Skip(operationsBefore));
+        Assert.DoesNotContain(AiOperation.SemanticMatching, provider.Operations.Skip(operationsBefore));
+        Assert.Equal(4, await database.SavedResumes.CountAsync(row => row.JobApplicationId == application.Id));
+        var latest = await database.SavedResumes.OrderByDescending(row => row.Id).FirstAsync(row => row.JobApplicationId == application.Id);
+        using var document = DocumentFormat.OpenXml.Packaging.WordprocessingDocument.Open(new MemoryStream(
+            new WordDocumentService().Generate(JsonSerializer.Deserialize<GeneratedResume>(latest.ResumeJson, JsonSerializerOptions.Web)!)), false);
+        Assert.Contains(versionThree.ProfessionalSummary, document.MainDocumentPart!.Document!.InnerText);
+        Assert.NotEqual(restored.ResumeId, revised.ResumeId);
+        Assert.Equal("Manually Edited Engineer", (await ReadResume(manual)).FullName);
+
+        async Task<AgentWorkflowView> Post<T>(string path, T body)
+        {
+            using var response = await client.PostAsJsonAsync(path, body);
+            response.EnsureSuccessStatusCode();
+            return (await response.Content.ReadFromJsonAsync<AgentWorkflowView>())!;
+        }
+
+        async Task<GeneratedResume> ReadResume(AgentResumeSummary card)
+        {
+            using var data = JsonDocument.Parse(await client.GetStringAsync($"api/agent/workflows/{card.ResumeId:D}/resume"));
+            Assert.Equal(initial.ConversationId, data.RootElement.GetProperty("conversationId").GetGuid());
+            return data.RootElement.GetProperty("resume").Deserialize<GeneratedResume>(JsonSerializerOptions.Web)!;
+        }
     }
 
     private sealed class WorkflowDb(DbContextOptions<JobPilotDbContext> options) : JobPilotDbContext(options)
@@ -174,6 +256,7 @@ public sealed class AgentWorkflowTests
         public bool AllowSemantic { get; set; }
         public bool LowCoverage { get; set; }
         public bool ExtractionFailure { get; set; }
+        public bool RevisionFailure { get; set; }
 
         public async Task<AiAssistantMessage> GenerateAsync(AiRequest request, CancellationToken cancellationToken = default)
         {
@@ -182,6 +265,12 @@ public sealed class AgentWorkflowTests
             {
                 case AiOperation.Agent:
                     IntentPrompt = Assert.IsType<AiUserMessage>(Assert.Single(request.History)).Text;
+                    if (IntentPrompt.Contains("Restore the previous version"))
+                        return new("""{"action":"restore_resume_version","sections":[],"format":null,"shorter":false,"version":null}""", []);
+                    if (IntentPrompt.Contains("Rewrite only"))
+                        return new("""{"action":"revise_resume","sections":["summary"],"format":null,"shorter":false,"version":null}""", []);
+                    if (IntentPrompt.Contains("two-page"))
+                        return new("""{"action":"revise_resume","sections":[],"format":"standard","shorter":false,"version":null}""", []);
                     return new("""{"action":"analyze_and_resume"}""", []);
                 case AiOperation.JobAnalysis when ExtractionFailure:
                     throw new AiProviderException("The extraction service is temporarily unavailable.", diagnosticCode: "temporary_provider_failure");
@@ -215,9 +304,28 @@ public sealed class AgentWorkflowTests
                 case AiOperation.ResumeGeneration when !ReleaseDraft.Task.IsCompleted:
                     Drafting.TrySetResult();
                     await ReleaseDraft.Task.WaitAsync(cancellationToken);
-                    return new("""{"selectedSkills":["C#" """, []);
+                    throw new AiProviderException("The mock provider could not generate the resume.");
                 case AiOperation.ResumeGeneration:
-                    return new("""{"selectedSkills":["C#","Invented"],"selectedExperienceIndices":[0]}""", []);
+                    var writer = Assert.IsType<AiUserMessage>(Assert.Single(request.History)).Text;
+                    if (writer.Contains("Rewrite only", StringComparison.Ordinal))
+                    {
+                        if (RevisionFailure)
+                            throw new AiProviderException("The mock provider could not revise the resume.");
+                        using var revision = JsonDocument.Parse(writer);
+                        Assert.Equal("summary", Assert.Single(revision.RootElement.GetProperty("sections").EnumerateArray()).GetString());
+                        Assert.DoesNotContain("editor@example.test", writer);
+                        Assert.Empty(revision.RootElement.GetProperty("evidence").EnumerateArray());
+                        var id = revision.RootElement.GetProperty("summaryPlan").GetProperty("evidence")[0].GetProperty("id").GetString();
+                        return new(JsonSerializer.Serialize(new
+                        {
+                            headline = new { text = "Unexpected headline", evidenceIds = new[] { id } },
+                            summary = new[] { new { text = "Supports coordinated software delivery and contributes practical engineering experience to maintained technical services.", evidenceIds = new[] { id } } },
+                            selectedSkills = new[] { "Invented" },
+                            experience = Array.Empty<object>(),
+                            projects = Array.Empty<object>()
+                        }), []);
+                    }
+                    return ResumeTestReply.For(request, "C#", "Invented");
                 default:
                     throw new InvalidOperationException("Unexpected model operation.");
             }

@@ -29,6 +29,7 @@ internal sealed class GeminiRetryHandler(ILogger<GeminiRetryHandler> logger) : D
                 if (wait > TimeSpan.Zero)
                     await Task.Delay(wait, cancellationToken);
                 using var retry = await CopyAsync(request, cancellationToken);
+                AiTurnMetrics.Record(null, null, retry: true);
                 response = await base.SendAsync(retry, cancellationToken);
             }
             catch

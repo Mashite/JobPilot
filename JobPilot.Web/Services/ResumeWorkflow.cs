@@ -24,13 +24,16 @@ internal sealed class ResumeWorkflow(IJSRuntime js)
         using var response = await client.PostAsJsonAsync("api/resumes/export-docx", draft, cancellationToken);
         await response.EnsureJobPilotSuccessAsync(cancellationToken);
         var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
-        await js.InvokeVoidAsync(
+        await DownloadDocumentAsync(bytes, cancellationToken);
+    }
+
+    public ValueTask DownloadDocumentAsync(byte[] bytes, CancellationToken cancellationToken) =>
+        js.InvokeVoidAsync(
             "jobPilot.downloadFile",
             cancellationToken,
             "JobPilotResume.docx",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             Convert.ToBase64String(bytes));
-    }
     private sealed record SavedVersionResponse(int Id);
 }
 

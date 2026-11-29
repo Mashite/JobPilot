@@ -119,10 +119,11 @@ public sealed class MasterCvTests : IDisposable
         var resume = await new ResumeGeneratorService(new OllamaModelProvider(client, "test"), normalizer)
             .GenerateAsync("Use Docker.", latest);
         Assert.Equal(["Docker"], resume.TechnicalSkills);
-        Assert.Equal("Platform Developer", resume.ProfessionalTitle);
-        Assert.Equal("Maintains verified development tooling.", resume.ProfessionalSummary);
-        Assert.Contains("Reduced build failures.", Assert.Single(resume.Experiences).Highlights);
-        Assert.Contains("Technologies: C#", Assert.Single(resume.Experiences).Highlights);
+        Assert.Equal("Technical Engineering Professional", resume.ProfessionalTitle);
+        Assert.NotEqual(latest.Summary, resume.ProfessionalSummary);
+        Assert.Equal(2, resume.Experiences.Count);
+        Assert.DoesNotContain(resume.Experiences.SelectMany(role => role.Highlights), entry => entry.StartsWith("Technologies:"));
+        Assert.Equal("private@example.invalid", resume.Email);
         Assert.DoesNotContain("private@example.invalid", handler.RequestBody);
     }
 
@@ -176,7 +177,7 @@ public sealed class MasterCvTests : IDisposable
                 {
                     message = new
                     {
-                        content = """{"selectedSkills":["Docker","Kubernetes"],"selectedExperienceIndices":[0]}"""
+                        content = ResumeTestReply.FromOllama(RequestBody, "Docker", "Kubernetes")
                     }
                 })
             };

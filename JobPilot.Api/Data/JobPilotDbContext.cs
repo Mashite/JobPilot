@@ -42,6 +42,9 @@ public class JobPilotDbContext(
             entity.Property(workflow => workflow.Intent).HasMaxLength(24);
             entity.Property(workflow => workflow.Stage).HasMaxLength(32);
             entity.Property(workflow => workflow.State).HasMaxLength(16);
+            entity.Property(workflow => workflow.Employer).HasMaxLength(200);
+            entity.HasIndex(workflow => new { workflow.ConversationId, workflow.ResumeVersion }).IsUnique()
+                .HasFilter("[ConversationId] IS NOT NULL AND [ResumeVersion] IS NOT NULL");
         });
         modelBuilder.Entity<CareerProfileRecord>(entity =>
         {

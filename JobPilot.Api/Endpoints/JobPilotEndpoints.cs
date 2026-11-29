@@ -126,6 +126,8 @@ internal static class JobPilotEndpoints
     {
         if (string.IsNullOrWhiteSpace(request.JobDescription))
             return Results.BadRequest("Job description is required.");
+        if (!IsResumeFormatValid(request.ResumeFormat))
+            return Results.BadRequest("Choose Concise, Standard, or Detailed.");
 
         var profile = await profileService.GetProfileAsync(cancellationToken);
         var errors = validator.Validate(profile);
@@ -139,12 +141,13 @@ internal static class JobPilotEndpoints
 
         var resume = await resumeGenerator.GenerateAsync(
             request.JobDescription, profile, cancellationToken, request.ConfirmedSkills, request.ConfirmedEvidence,
-            request.IncludeAllExperiences);
+            request.IncludeAllExperiences, request.ResumeFormat, request.IncludeContact, request.TargetJobTitle,
+            analysis: request.Analysis, shorter: request.Shorter, evidenceIds: request.EvidenceIds);
         return Results.Ok(resume);
     }
 
     private static async Task<IResult> GenerateResumeDocx(
-        AnalyzeJobRequest request,
+        GenerateResumeRequest request,
         CandidateProfileService profileService,
         CandidateProfileValidator validator,
         ResumeGeneratorService resumeGenerator,
@@ -153,6 +156,8 @@ internal static class JobPilotEndpoints
     {
         if (string.IsNullOrWhiteSpace(request.JobDescription))
             return Results.BadRequest("Job description is required.");
+        if (!IsResumeFormatValid(request.ResumeFormat))
+            return Results.BadRequest("Choose Concise, Standard, or Detailed.");
 
         var profile = await profileService.GetProfileAsync(cancellationToken);
         var errors = validator.Validate(profile);
@@ -164,7 +169,9 @@ internal static class JobPilotEndpoints
             });
         }
 
-        var resume = await resumeGenerator.GenerateAsync(request.JobDescription, profile, cancellationToken);
+        var resume = await resumeGenerator.GenerateAsync(request.JobDescription, profile, cancellationToken,
+            request.ConfirmedSkills, request.ConfirmedEvidence, request.IncludeAllExperiences, request.ResumeFormat,
+            request.IncludeContact, request.TargetJobTitle, analysis: request.Analysis, shorter: request.Shorter, evidenceIds: request.EvidenceIds);
         var documentBytes = wordService.Generate(resume);
         return Results.File(
             documentBytes,
@@ -196,6 +203,11 @@ internal static class JobPilotEndpoints
                 new { error = "Message is required." });
         }
 
+        if (!IsResumeFormatValid(request.ResumeFormat))
+            return Results.BadRequest("Choose Concise, Standard, or Detailed.");
         return Results.Ok(await agent.RunAsync(request, cancellationToken));
     }
+
+    internal static bool IsResumeFormatValid(string? value) =>
+        value is null || value.Trim().ToLowerInvariant() is "concise" or "standard" or "detailed";
 }
