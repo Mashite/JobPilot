@@ -7,6 +7,10 @@ Keep the configured model and provider credentials in their existing local confi
 ```powershell
 # Optional limit for Master CV context sent in a turn (default 48,000 characters).
 $env:CareerAgent__ContextCharacters = '48000'
+# Optional operation budgets (defaults shown).
+$env:CareerAgent__MaxInputTokens = '48000'
+$env:CareerAgent__MaxOutputTokens = '16000'
+$env:CareerAgent__RepairAttempts = '2'
 ```
 
 Run `dotnet run --project JobPilot.Api` and `dotnet run --project JobPilot.Web` in separate terminals. Open the Web URL printed at startup and select **AI Assistant**. An explicit `CareerAgent__Enabled=false` in the API host selects the legacy Assistant. Restart the API and reload the Assistant after a configuration change. Existing database migrations remain in use.
@@ -34,5 +38,17 @@ Use a disposable local database and only synthetic Master CVs and listings. Run 
 | E | Ask, “Export my latest resume.” | The export tool uses the existing saved artifact and produces the download without new analysis or writing. Compare DOCX content to the editor. |
 
 Check the API log entry beginning with `Career agent`. It lists the operation ID, active implementation, provider and model, available tools, requested calls, executed calls and outcomes, provider invocations, reported input and output tokens, elapsed time, retries, and final outcome. A turn without tool calls logs `requested none` and `executed none`. Token values can be absent when the provider does not report them. Keep logs and DOCX outputs local.
+
+## Repeat the resume stabilization test
+
+In a fresh Assistant conversation with a saved Master CV, paste a listing and ask for a tailored resume. Confirm the saved version opens in the editor and that “Export my latest resume” produces a DOCX. A missing resume on the first lookup is expected. If a tool fails, record the operation ID and compare the related entries.
+
+- `Career tool` records the tool order, result, error code, safe reason, retryability, known validation fields, duration, and request and response byte counts. Validation errors can carry a prerequisite and recovery instruction. An unchanged failed request or an attempted repeat of a non-retryable tool stops the turn. The repair budget controls how many corrections the agent can attempt.
+- `Career provider request` records each invocation, requested tool names, duration, response status, and reported input, output, cached input, and reasoning tokens where available. Context component sizes are approximate UTF-8 bytes, including instructions, schemas, conversation, source results by type, and tool arguments. Preflight input estimates use bytes divided by three and include estimated message overhead. They are separate from provider-reported counts.
+- `Career OpenAI transport` correlates individual attempts, including retries, with the turn and provider request sequence. `Career agent` records operation totals, budget settings, and context resets. A model invocation already in flight can report more tokens than the preflight estimate. The service uses the reported usage when deciding whether to send the next request.
+
+Candidate tools share the evidence already returned in a turn. Reading the Master CV after the structured profile can return stored sections and a source limitation without sending those profile items again. After a large artifact tool call, the service can start a fresh provider request with compact tool results and the existing evidence references. Provider-native calls and results are kept together in their original context.
+
+The original failing live turn reported 165,097 input and 11,428 output tokens. Its trace did not record arguments or rejection codes. It confirms that none of the listed resume saves succeeded and cannot identify the check that rejected each call. In the synthetic repair test, the rejected draft arguments measured 8,918 bytes. The next provider request replayed zero bytes of those arguments. The corrected draft saved, and a separate simulated database write failure left no new version. These measurements describe the fixture. Repeat the live scenario only with approval for the provider calls.
 
 For this MVP, the agent can read the structured profile and stored imported sections. An original uploaded file is reported as unavailable because the existing import flow does not store it. Imported review text is discovery context. Verified structured facts are the source for saved claims. The same provider performs a separate bounded support check, so live runs should still be reviewed for fabrication and weak citations. Conversation history comes from the current Web session, while saved assessments, resume versions, and turn receipts live in the existing workflow store.

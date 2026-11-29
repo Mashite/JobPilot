@@ -434,7 +434,16 @@
             errorMessage = result.Error;
             if (result.Message is not null || result.Resume is not null || result.Assessment is not null)
             {
-                var reply = new ChatMessage("assistant", result.Message ?? "Saved work is available below.", [],
+                var summary = result.ResumeStatus switch
+                {
+                    "created" => "A new resume was saved.",
+                    "revised" => "A new resume version was saved.",
+                    "previously_saved" => "Here is the previously saved resume.",
+                    "persistence_failed" or "unsaved_draft" when result.Resume is not null => "The previous resume is still available.",
+                    _ when result.Assessment is not null => "The saved job assessment is available below.",
+                    _ => "Here is the result of this turn."
+                };
+                var reply = new ChatMessage("assistant", result.Message ?? summary, [],
                     new AgentWorkflowView(result.Id, "completed", "completed", null, result.Message, result.CanRetry, null, result.Resume),
                     result.Assessment);
                 var existing = messages.FindIndex(item => item.Workflow?.Id == result.Id);

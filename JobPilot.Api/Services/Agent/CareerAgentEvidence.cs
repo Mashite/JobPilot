@@ -105,6 +105,8 @@ internal sealed class CareerAgentEvidence
         for (; offset < end; offset++)
         {
             var item = items[offset];
+            if (supplied.Contains(item.Id))
+                continue;
             var length = JsonSerializer.SerializeToElement(item, JsonSerializerOptions.Web).GetRawText().Length + 1;
             if (size + length > limit)
                 break;
@@ -112,19 +114,19 @@ internal sealed class CareerAgentEvidence
             supplied.Add(item.Id);
             page.Add(item);
         }
-        if (page.Count == 0 && offset < end)
-            throw new CareerToolException("The Master CV context budget for this turn is exhausted.");
         return new(page, offset < end ? offset : null);
     }
 
-    public CareerEvidenceItem[] Resolve(string[]? ids, int? roleIndex = null)
+    public CareerEvidenceItem[] Resolve(string[]? ids, int? roleIndex = null, string field = "evidenceIds")
     {
         if (ids is null || ids.Length is < 1 or > 8 || ids.Any(id => id is null || !supplied.Contains(id)) ||
             ids.Distinct(StringComparer.Ordinal).Count() != ids.Length)
-            throw new CareerToolException("Cite one to eight distinct evidence IDs returned by a context tool in this turn.");
+            throw new CareerToolException("Cite one to eight distinct evidence IDs returned by a context tool in this turn.",
+                "invalid_evidence_ids", Fields: [field], Recovery: "Use the IDs already returned by a candidate context tool.");
         var facts = ids.Select(id => byId[id]).ToArray();
         if (facts.Any(fact => !fact.Verified || roleIndex is not null && fact.RoleIndex != roleIndex))
-            throw new CareerToolException("Use verified evidence from the relevant employment entry for this claim.");
+            throw new CareerToolException("Use verified evidence from the relevant employment entry for this claim.",
+                "evidence_scope_mismatch", Fields: [field], Recovery: "Use a verified ID that matches the item's role index.");
         return facts;
     }
 
@@ -140,7 +142,11 @@ internal sealed class CareerAgentEvidence
         string.Join(" · ", values.Where(value => !string.IsNullOrWhiteSpace(value)));
 }
 
-internal sealed class CareerToolException(string message, string? code = null) : Exception(message)
+internal sealed record CareerToolError(string Code, string Message, bool Retryable, string[] Fields,
+    string? Prerequisite = null, string? Recovery = null);
+
+internal sealed class CareerToolException(string message, string code = "validation_failed", bool Retryable = true,
+    string[]? Fields = null, string? Prerequisite = null, string? Recovery = null) : Exception(message)
 {
-    public string? Code { get; } = code;
+    public CareerToolError Error { get; } = new(code, message, Retryable, Fields ?? [], Prerequisite, Recovery);
 }

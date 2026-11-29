@@ -21,7 +21,7 @@ internal sealed record CareerChatContext(string Role, string Text);
 internal sealed record CareerChatRequest(string Message, string? JobDescription, string? ResumeFormat, bool IncludeContact,
     CareerChatContext[] History);
 internal sealed record CareerChatResult(Guid Id, Guid ConversationId, string? Message, string? Error, bool CanRetry,
-    AgentResumeSummary? Resume, CareerAssessmentView? Assessment, byte[]? Document);
+    AgentResumeSummary? Resume, CareerAssessmentView? Assessment, byte[]? Document, string? ResumeStatus);
 
 public sealed record AgentWorkflowView(Guid Id, string Stage, string State, string? Error, string? Message, bool CanRetry,
     AgentAnalysisSummary? Analysis, AgentResumeSummary? Resume)

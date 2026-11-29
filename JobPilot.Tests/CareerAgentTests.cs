@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text;
 using System.Text.Json;
 using DocumentFormat.OpenXml.Packaging;
 using JobPilot.Api.Data;
@@ -17,10 +18,11 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Xunit.Abstractions;
 
 namespace JobPilot.Tests;
 
-public sealed class CareerAgentTests
+public sealed class CareerAgentTests(ITestOutputHelper output)
 {
     private static readonly JsonSerializerOptions Json = JsonSerializerOptions.Web;
 
@@ -305,12 +307,15 @@ public sealed class CareerAgentTests
         using var handler = new CareerWireHandler();
         using var provider = new OpenAiModelProvider(new HttpClient(handler), "test-key",
             new OpenAiProviderSettings("gpt-6-luna", 4096, TimeSpan.FromSeconds(10)), NullLogger<OpenAiModelProvider>.Instance);
-        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", fact, true), wireProvider: provider);
+        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", fact, true), wireProvider: provider,
+            settings: new() { ["CareerAgent:MaxOutputTokens"] = "1000" });
         var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Read my Master CV.", null, null, false, []));
         Assert.Null(result.Error);
         Assert.Equal(2, handler.Requests.Count);
         var initial = handler.Requests[0];
         Assert.Equal("gpt-6-luna", initial.GetProperty("model").GetString());
+        Assert.Equal(1000, initial.GetProperty("max_output_tokens").GetInt32());
+        Assert.Equal(997, handler.Requests[1].GetProperty("max_output_tokens").GetInt32());
         Assert.Contains(initial.GetProperty("tools").EnumerateArray(), tool =>
             tool.GetProperty("name").GetString() == "read_master_cv" && tool.GetProperty("type").GetString() == "function");
         Assert.DoesNotContain(fact, initial.GetRawText());
@@ -321,6 +326,161 @@ public sealed class CareerAgentTests
         var trace = Assert.Single(app.Traces);
         Assert.Equal(22, trace["InputTokens"]);
         Assert.Equal(6, trace["OutputTokens"]);
+        Assert.Collection(app.ProviderRequests, first =>
+        {
+            Assert.Equal(1, first["RequestSequence"]);
+            Assert.Equal(11, first["InputTokens"]);
+            Assert.Equal(3, first["OutputTokens"]);
+            Assert.Equal(4, first["CachedInputTokens"]);
+            Assert.Equal(1, first["ReasoningTokens"]);
+            Assert.Equal("read_master_cv", first["RequestedTools"]);
+        }, second =>
+        {
+            Assert.Equal(2, second["RequestSequence"]);
+            Assert.Equal("none", second["RequestedTools"]);
+            Assert.Contains("masterCv=", Assert.IsType<string>(second["ContextSizes"]));
+        });
+    }
+
+    [Fact]
+    public async Task CorrectedDraftCanBeSavedAfterStructuredErrorWithoutReplayingRejectedPayload()
+    {
+        const string fact = "Cataloged lacquer discs for a public sound archive.";
+        const string marker = "discarded-synthetic-draft";
+        var rejected = new CareerResumeDraft(null, new(string.Concat(Enumerable.Repeat(marker, 350)), ["unknown"]), null, null, null,
+            null, null, null);
+        var rejectedBytes = Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(rejected, Json));
+        await using var app = await CareerTestApp.StartAsync(Profile("Archivist", fact, true));
+        app.Provider.Next = request =>
+        {
+            var failure = Observe(request, "save_resume");
+            if (failure is { } saved && saved.GetProperty("ok").GetBoolean())
+                return Answer("A resume was saved.");
+            if (Observe(request, "get_candidate_profile") is not { } candidate)
+                return Calls(Call("get_candidate_profile", new { offset = 0 }), Call("read_master_cv", new { offset = 0 }),
+                    Call("get_resume", new { version = (int?)null }));
+            var profile = candidate.GetProperty("data");
+            var source = Observe(request, "read_master_cv")!.Value.GetProperty("data");
+            Assert.Contains("Original imported context", source.GetRawText());
+            Assert.DoesNotContain(fact, source.GetRawText());
+            Assert.Equal("not_found", Observe(request, "get_resume")!.Value.GetProperty("data").GetProperty("status").GetString());
+            if (failure is null)
+                return Calls(Call("save_resume", rejected));
+            Assert.Equal("required_fields", failure.Value.GetProperty("code").GetString());
+            Assert.True(failure.Value.GetProperty("retryable").GetBoolean());
+            Assert.Equal("headline", failure.Value.GetProperty("fields")[0].GetString());
+            var retainedBytes = request.History.OfType<AiAssistantMessage>().SelectMany(message => message.ToolCalls)
+                .Where(call => call.Name == "save_resume").Sum(call => Encoding.UTF8.GetByteCount(call.Arguments.GetRawText()));
+            Assert.Equal(0, retainedBytes);
+            Assert.DoesNotContain(request.History.OfType<AiUserMessage>(), message => message.Text.Contains(marker, StringComparison.Ordinal));
+            output.WriteLine($"Rejected synthetic draft arguments before compaction: {rejectedBytes} bytes. Replayed on the repair request: {retainedBytes} bytes.");
+            return Calls(Call("save_resume", new CareerResumeDraft(new("Archivist", [FindEvidence(profile, "Archivist")]),
+                new(fact + "\n" + "Works with archival media.", [FindEvidence(profile, fact)]),
+                [new("Lacquer disc cataloging", "Sound carrier stewardship", [FindEvidence(profile, fact)])], null, null, null, null, null)));
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Write a tailored resume.", "Archive role", null, false, []));
+        Assert.Null(result.Error);
+        Assert.Equal("created", result.ResumeStatus);
+        var resume = await app.Resume(result.Resume!.ResumeId);
+        Assert.Equal("Sound carrier stewardship", resume.SkillCategories["Lacquer disc cataloging"]);
+        Assert.DoesNotContain('\n', resume.ProfessionalSummary);
+        Assert.Equal(1, Assert.Single(app.Traces)["Compactions"]);
+        var trace = Assert.Single(app.ToolExecutions, item => Equals(item["ErrorCode"], "required_fields"));
+        Assert.Equal("headline", trace["ValidationFields"]);
+        Assert.Equal(rejectedBytes, trace["RequestBytes"]);
+    }
+
+    [Fact]
+    public async Task IdenticalInvalidArgumentsAreBlockedEvenIfPropertyOrderChanges()
+    {
+        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", "Mentored students.", false));
+        app.Provider.Next = request =>
+        {
+            var prior = Observe(request, "get_resume");
+            if (prior is null)
+                return Calls(Call("get_resume", new { version = "wrong type", extra = 1 }));
+            Assert.Equal("invalid_arguments", prior.Value.GetProperty("code").GetString());
+            Assert.Contains("version", prior.Value.GetProperty("fields").GetRawText());
+            return Calls(Call("get_resume", new { extra = 1, version = "wrong type" }));
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Show my resume.", null, null, false, []));
+        Assert.NotNull(result.Error);
+        Assert.False(result.CanRetry);
+        Assert.Equal(2, app.Provider.Calls);
+        Assert.Equal(["failed", "blocked"], app.ToolExecutions.Select(item => item["ToolStatus"]));
+        Assert.Equal("repeated_failure", Assert.Single(app.Traces)["Outcome"]);
+    }
+
+    [Fact]
+    public async Task MissingRevisionTargetIsNonRetryableEvenWithDifferentArguments()
+    {
+        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", "Mentored students.", false));
+        app.Provider.Next = request =>
+        {
+            if (Observe(request, "save_resume_revision") is { } prior)
+            {
+                Assert.Equal("resume_not_found", prior.GetProperty("code").GetString());
+                Assert.False(prior.GetProperty("retryable").GetBoolean());
+                Assert.Contains("save_resume", prior.GetProperty("recovery").GetString());
+            }
+            return Calls(Call("save_resume_revision", new CareerRevision(Guid.NewGuid(), new(null, null, null, null, null, null, null, null))));
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Revise my resume.", null, null, false, []));
+        Assert.Null(result.Resume);
+        Assert.False(result.CanRetry);
+        Assert.Equal(2, app.Provider.Calls);
+        Assert.Equal(["failed", "blocked"], app.ToolExecutions.Select(item => item["ToolStatus"]));
+    }
+
+    [Fact]
+    public async Task CorrectableFailuresStopAtConfiguredRepairLimit()
+    {
+        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", "Mentored students.", false),
+            settings: new() { ["CareerAgent:RepairAttempts"] = "1" });
+        app.Provider.Next = _ => Calls(Call("get_resume", new { version = -app.Provider.Calls }));
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Show my resume.", null, null, false, []));
+        Assert.Contains("repair limit", result.Error);
+        Assert.Equal(2, app.Provider.Calls);
+        Assert.Equal("repair_limit", Assert.Single(app.Traces)["Outcome"]);
+    }
+
+    [Fact]
+    public async Task PersistenceFailureDoesNotClaimAnArtifactWasSaved()
+    {
+        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", "Mentored students.", false), rejectResumeSave: true);
+        app.Provider.Next = request =>
+        {
+            if (ToolResult(request, "get_candidate_profile") is not { } evidence)
+                return Calls(Call("get_candidate_profile", new { offset = 0 }));
+            return Calls(Call("save_resume", new CareerResumeDraft(new("Teacher", [FindEvidence(evidence, "Teacher")]),
+                new("Mentored students.", [FindEvidence(evidence, "Mentored students.")]), null, null, null, null, null, null)));
+        };
+        var conversation = Guid.NewGuid();
+        var result = await app.Send(conversation, Guid.NewGuid(), new("Save a resume.", null, null, false, []));
+        Assert.Equal("persistence_failed", result.ResumeStatus);
+        Assert.Contains("could not be saved", result.Error);
+        Assert.Null(result.Message);
+        Assert.Null(result.Resume);
+        Assert.True(result.CanRetry);
+        Assert.Equal(3, app.Provider.Calls);
+        using var absent = await app.Client.GetAsync($"api/agent/workflows/{conversation:D}/active-resume");
+        Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
+        Assert.Equal("persistence_failed", app.ToolExecutions.Last()["ErrorCode"]);
+    }
+
+    [Fact]
+    public async Task OperationInputBudgetStopsFurtherProviderRequests()
+    {
+        await using var app = await CareerTestApp.StartAsync(Profile("Teacher", "Mentored students.", false),
+            settings: new() { ["CareerAgent:MaxInputTokens"] = "8000" });
+        app.Provider.ReportedInput = 8_000;
+        app.Provider.Next = _ => Calls(Call("read_master_cv", new { offset = 0 }));
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Read my Master CV.", null, null, false, []));
+        Assert.Contains("token budget", result.Error);
+        Assert.DoesNotContain("Saved work", result.Error);
+        Assert.Equal(1, app.Provider.Calls);
+        Assert.Equal(8_000, Assert.Single(app.ProviderRequests)["InputTokens"]);
+        Assert.Equal("operation_token_budget", Assert.Single(app.Traces)["Outcome"]);
     }
 
     [Theory]
@@ -398,6 +558,21 @@ public sealed class CareerAgentTests
     private static JsonElement? ToolResult(AiRequest request, string name) => request.History.OfType<AiToolResultMessage>()
         .LastOrDefault(item => item.Call.Name == name && item.Result.GetProperty("ok").GetBoolean())?.Result.GetProperty("data");
 
+    private static JsonElement? Observe(AiRequest request, string name)
+    {
+        var recent = request.History.OfType<AiToolResultMessage>().LastOrDefault(item => item.Call.Name == name);
+        if (recent is not null)
+            return recent.Result;
+        var continuation = request.History.OfType<AiUserMessage>().LastOrDefault(item => item.Text.StartsWith("{\"context\":", StringComparison.Ordinal));
+        if (continuation is null)
+            return null;
+        using var json = JsonDocument.Parse(continuation.Text);
+        JsonElement? result = null;
+        foreach (var item in json.RootElement.GetProperty("toolResults").EnumerateArray().Where(item => item.GetProperty("tool").GetString() == name))
+            result = item.GetProperty("result").Clone();
+        return result;
+    }
+
     private static AiToolCall Call(string name, object arguments) => new(name, JsonSerializer.SerializeToElement(arguments, Json));
     private static AiAssistantMessage Calls(params AiToolCall[] calls) => new("", calls);
     private static AiAssistantMessage Answer(string text) => new(text, []);
@@ -408,11 +583,14 @@ public sealed class CareerAgentTests
         public int Calls { get; private set; }
         public int VerificationCalls { get; private set; }
         public int[] UnsupportedClaims { get; set; } = [];
+        public int? ReportedInput { get; set; }
         public List<string> Executed { get; } = [];
 
         public Task<AiAssistantMessage> GenerateAsync(AiRequest request, CancellationToken cancellationToken = default)
         {
             Calls++;
+            if (ReportedInput is int input)
+                AiTurnMetrics.Record(input, 100);
             if (request.OutputSchema is not null)
             {
                 VerificationCalls++;
@@ -441,7 +619,8 @@ public sealed class CareerAgentTests
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = JsonContent.Create(new { id = "resp_test", @object = "response", status = "completed",
-                    output = new[] { response }, usage = new { input_tokens = 11, output_tokens = 3, total_tokens = 14 } })
+                    output = new[] { response }, usage = new { input_tokens = 11, output_tokens = 3, total_tokens = 14,
+                        input_tokens_details = new { cached_tokens = 4 }, output_tokens_details = new { reasoning_tokens = 1 } } })
             };
         }
     }
@@ -449,14 +628,23 @@ public sealed class CareerAgentTests
     private sealed class CareerTrace : ILoggerProvider, ILogger
     {
         public ConcurrentQueue<IReadOnlyDictionary<string, object?>> Entries { get; } = new();
+        public ConcurrentQueue<IReadOnlyDictionary<string, object?>> ProviderRequests { get; } = new();
+        public ConcurrentQueue<IReadOnlyDictionary<string, object?>> ToolExecutions { get; } = new();
         public ILogger CreateLogger(string categoryName) => categoryName.EndsWith(nameof(CareerAgentService), StringComparison.Ordinal)
             ? this : NullLogger.Instance;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
-            if (state is IEnumerable<KeyValuePair<string, object?>> properties)
-                Entries.Enqueue(properties.ToDictionary(item => item.Key, item => item.Value));
+            if (state is not IEnumerable<KeyValuePair<string, object?>> properties)
+                return;
+            var entry = properties.ToDictionary(item => item.Key, item => item.Value);
+            if (entry.ContainsKey("Outcome"))
+                Entries.Enqueue(entry);
+            else if (entry.ContainsKey("RequestSequence"))
+                ProviderRequests.Enqueue(entry);
+            else if (entry.ContainsKey("ToolOrder"))
+                ToolExecutions.Enqueue(entry);
         }
         public void Dispose() { }
     }
@@ -467,9 +655,11 @@ public sealed class CareerAgentTests
         public HttpClient Client => client;
         public ScriptedProvider Provider => provider;
         public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> Traces => trace.Entries;
+        public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> ProviderRequests => trace.ProviderRequests;
+        public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> ToolExecutions => trace.ToolExecutions;
 
         public static async Task<CareerTestApp> StartAsync(CandidateProfile? profile, bool enabled = true, bool failProfileRead = false,
-            IAiModelProvider? wireProvider = null)
+            IAiModelProvider? wireProvider = null, bool rejectResumeSave = false, Dictionary<string, string>? settings = null)
         {
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
@@ -479,6 +669,8 @@ public sealed class CareerAgentTests
             var builder = WebApplication.CreateBuilder(new WebApplicationOptions { EnvironmentName = "Production" });
             if (!enabled)
                 builder.Configuration["CareerAgent:Enabled"] = "false";
+            foreach (var (key, value) in settings ?? [])
+                builder.Configuration[key] = value;
             builder.Configuration["CandidateProfile:Path"] = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "fixture.json");
             builder.Logging.ClearProviders();
             builder.Logging.AddProvider(trace);
@@ -511,6 +703,11 @@ public sealed class CareerAgentTests
                 }
                 if (failProfileRead)
                     await database.Database.ExecuteSqlRawAsync("DROP TABLE CareerProfiles");
+                if (rejectResumeSave)
+                    await database.Database.ExecuteSqlRawAsync("""
+                        CREATE TRIGGER prevent_resume_save BEFORE UPDATE OF ResumeJson ON AgentWorkflows
+                        WHEN NEW.ResumeJson IS NOT NULL BEGIN SELECT RAISE(ABORT, 'synthetic save failure'); END
+                        """);
             }
             app.MapAgentWorkflows();
             app.Urls.Add("http://127.0.0.1:0");
