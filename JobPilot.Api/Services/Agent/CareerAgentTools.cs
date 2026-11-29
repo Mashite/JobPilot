@@ -8,12 +8,23 @@ internal static class CareerAgentTools
     private static readonly object Integer = new { type = "integer" };
     private static readonly object OptionalText = new { type = new[] { "string", "null" } };
     private static readonly object OptionalInteger = new { type = new[] { "integer", "null" } };
-    private static readonly object EvidenceIds = List(Text);
+    private static readonly object EvidenceIds = new { type = "array", items = Text, maxItems = 8,
+        description = "Use one to eight distinct verified evidence IDs for positive claims. Leave empty only for an unverified job qualification." };
     private static readonly object Statement = Shape([("text", Text), ("evidenceIds", EvidenceIds)]);
+    private static readonly string SkillLimits = string.Join(", ", new[] { "concise", "standard", "detailed" }.Select(format =>
+    {
+        var budget = ResumeBudget.Resolve(format);
+        return $"{format}: {budget.Skills} skills and {budget.MaxWords} total words";
+    }));
+    private static readonly object SkillItems = Shape([
+        ("text", new { type = "string", description = $"Distinct skill name, up to {CareerAgentArtifacts.SkillNameLimit} characters." }),
+        ("category", new { type = "string", description = $"Nonempty model-chosen label, up to {CareerAgentArtifacts.CategoryLimit} characters." }),
+        ("evidenceIds", EvidenceIds)]);
     private static object Draft(bool revision) => Shape([
         ("headline", revision ? Shape([("text", Text), ("evidenceIds", EvidenceIds)], optional: true) : Statement),
         ("summary", revision ? Shape([("text", Text), ("evidenceIds", EvidenceIds)], optional: true) : Statement),
-        ("skills", List(Shape([("text", Text), ("category", Text), ("evidenceIds", EvidenceIds)]), optional: true)),
+        ("skills", new { type = new[] { "array", "null" }, items = SkillItems, maxItems = ResumeBudget.Resolve("detailed").Skills,
+            description = $"Use distinct names and verified evidence. Format limits: {SkillLimits}." }),
         ("experience", List(Shape([("roleIndex", Integer), ("highlights", List(Statement))]), optional: true)),
         ("projects", List(Statement, optional: true)),
         ("format", new { type = new[] { "string", "null" }, @enum = new string?[] { "concise", "standard", "detailed", null } }),
@@ -22,10 +33,10 @@ internal static class CareerAgentTools
 
     public static readonly IReadOnlyList<Ai.AiTool> Catalog =
     [
-        Tool("get_candidate_profile", "Read previously unread structured career facts with evidence IDs and employment role indices. Start at offset 0 and use nextOffset.",
+        Tool("get_candidate_profile", "Read a compact career overview and representative evidence IDs. Use offset 0. Use read_master_cv for more source detail.",
             Shape([("offset", Integer)])),
-        Tool("read_master_cv", "Read previously unread Master CV evidence and stored import sections. This includes the structured profile. Use offset 0, the importedSectionsOffset, or nextOffset.",
-            Shape([("offset", Integer)])),
+        Tool("read_master_cv", "Read detailed, previously unread Master CV evidence. Use offset 0 or nextOffset. Set focus to null for broad retrieval, or use a source ID or search phrase for focused retrieval.",
+            Shape([("offset", Integer), ("focus", OptionalText)])),
         Tool("get_job_description", "Read the current listing. Start at offset 0 and continue at nextOffset.", Shape([("offset", Integer)])),
         Tool("get_job_analysis", "Retrieve a saved assessment for the current job.", Shape([])),
         Tool("save_job_analysis", "Save a contextual assessment. Use exact listing excerpts and cite returned verified career IDs for supported, transferable, and confirmed gap findings.",
@@ -38,6 +49,8 @@ internal static class CareerAgentTools
             Draft(revision: false)),
         Tool("save_resume_revision", "Save changes to the active resume. Supply its ID, set only requested changes, and use null for unchanged fields. Cite changed claims. Keep target metadata null.",
             Shape([("resumeId", Text), ("changes", Draft(revision: true))])),
+        Tool("repair_resume_draft", "Apply a scoped correction to the unsaved draft in this turn, then validate and save it. Use the returned draft ID and select only affected fields. Set all other fields in changes to null.",
+            Shape([("draftId", Text), ("fields", List(Choice(CareerPendingDraft.Sections))), ("changes", Draft(revision: true))])),
         Tool("export_resume", "Render a saved resume as DOCX. Use null for the active version.", Shape([("version", OptionalInteger)]))
     ];
 

@@ -11,6 +11,9 @@ $env:CareerAgent__ContextCharacters = '48000'
 $env:CareerAgent__MaxInputTokens = '48000'
 $env:CareerAgent__MaxOutputTokens = '16000'
 $env:CareerAgent__RepairAttempts = '2'
+# Optional reserves applied to source retrieval (defaults shown).
+$env:CareerAgent__CompletionInputReserve = '8000'
+$env:CareerAgent__CompletionOutputReserve = '2000'
 ```
 
 Run `dotnet run --project JobPilot.Api` and `dotnet run --project JobPilot.Web` in separate terminals. Open the Web URL printed at startup and select **AI Assistant**. An explicit `CareerAgent__Enabled=false` in the API host selects the legacy Assistant. Restart the API and reload the Assistant after a configuration change. Existing database migrations remain in use.
@@ -50,5 +53,15 @@ In a fresh Assistant conversation with a saved Master CV, paste a listing and as
 Candidate tools share the evidence already returned in a turn. Reading the Master CV after the structured profile can return stored sections and a source limitation without sending those profile items again. After a large artifact tool call, the service can start a fresh provider request with compact tool results and the existing evidence references. Provider-native calls and results are kept together in their original context.
 
 The original failing live turn reported 165,097 input and 11,428 output tokens. Its trace did not record arguments or rejection codes. It confirms that none of the listed resume saves succeeded and cannot identify the check that rejected each call. In the synthetic repair test, the rejected draft arguments measured 8,918 bytes. The next provider request replayed zero bytes of those arguments. The corrected draft saved, and a separate simulated database write failure left no new version. These measurements describe the fixture. Repeat the live scenario only with approval for the provider calls.
+
+## Scoped draft repair and source budgets
+
+The later live turn reported 40,932 input and 3,490 output tokens across four provider requests. It returned 49,587 bytes across the overview and four Master CV reads. Its `invalid_skills` code covered count, text, category, and duplicates, so the trace cannot identify which fired. The individual checks now have separate codes and indexed field paths. Skill count and text limits include applicable numeric limits. Whitespace and compatible exact duplicates are normalized. Entries with conflicting names, categories, or citations require an explicit correction.
+
+When validation returns a draft ID, the model can call `repair_resume_draft` with only the affected sections. The original draft remains in operation memory. The server revalidates and verifies the repaired draft before saving. The draft ID expires with the turn. Skills-only repair compacts the provider context to the affected section, relevant cited excerpts, and concise tool results. The stored draft retains the other sections and their citations.
+
+`get_candidate_profile` returns a compact overview, while `read_master_cv` returns previously unread detail in pages of up to 30,000 bytes, subject to the turn budget. A focus query can retrieve a particular source ID or search for an excerpt. An exact repetition in an imported section can refer to a structured source ID while retaining its original section heading and review status. The model receives short lookup IDs, and stored artifacts retain stable evidence references.
+
+The `Career source admission`, `Career budget`, `Career context`, and `Career draft` events report source offsets and sizes, projected replay cost and remaining budgets, bytes before and after compaction, and draft and save milestones. Source delivery accounts for the next request and another replay before granting bytes against the completion reserve. Estimates guide admission, while provider-reported usage and the output ceiling still govern the operation limits. The default total budgets are unchanged.
 
 For this MVP, the agent can read the structured profile and stored imported sections. An original uploaded file is reported as unavailable because the existing import flow does not store it. Imported review text is discovery context. Verified structured facts are the source for saved claims. The same provider performs a separate bounded support check, so live runs should still be reviewed for fabrication and weak citations. Conversation history comes from the current Web session, while saved assessments, resume versions, and turn receipts live in the existing workflow store.

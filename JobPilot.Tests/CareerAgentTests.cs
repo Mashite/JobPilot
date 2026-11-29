@@ -390,6 +390,195 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         Assert.Equal(rejectedBytes, trace["RequestBytes"]);
     }
 
+    [Theory]
+    [InlineData("duplicate", "duplicate_skill_name", "skills.1.text", 0)]
+    [InlineData("blank-category", "skill_category_required", "skills.0.category", 0)]
+    [InlineData("long-category", "skill_category_too_long", "skills.0.category", 80)]
+    [InlineData("long-name", "skill_name_too_long", "skills.0.text", 120)]
+    [InlineData("count", "skill_count_exceeded", "skills", 15)]
+    public void SkillsValidationIdentifiesSpecificConditionsAndLimits(string scenario, string code, string field, int limit)
+    {
+        const string fact = "Cataloged recordings.";
+        var profile = Profile("Archivist", fact, false);
+        var evidence = new CareerAgentEvidence(profile, 1_000);
+        var items = evidence.Read(0, 8_000).Items;
+        var id = items.Single(item => item.Text == fact).Id;
+        var label = new CareerSkill("Sound preservation", "Archival practice", [id]);
+        CareerSkill[] skills = scenario switch
+        {
+            "duplicate" => [label, label with { Category = "Different group" }],
+            "blank-category" => [label with { Category = " " }],
+            "long-category" => [label with { Category = new string('x', 81) }],
+            "long-name" => [label with { Text = new string('x', 121) }],
+            _ => Enumerable.Range(1, 16).Select(index => label with { Text = $"Distinct archival entry {index}" }).ToArray()
+        };
+        var draft = new CareerResumeDraft(new("Archivist", [items.Single(item => item.Text == "Archivist").Id]),
+            new(fact, [id]), skills, null, null, null, null, null);
+        var error = Assert.Throws<CareerToolException>(() => CareerAgentArtifacts.Assemble(draft, null, profile, evidence, "", null, false, []));
+        Assert.Equal(code, error.Error.Code);
+        Assert.Contains(field, error.Error.Fields);
+        Assert.Equal(limit == 0 ? null : limit, error.Error.Limit?.Maximum);
+    }
+
+    [Fact]
+    public void SkillNormalizationPreservesCitationsAndRemovesOnlyCompatibleDuplicates()
+    {
+        const string fact = "Cataloged recordings.";
+        var profile = Profile("Archivist", fact, false);
+        var evidence = new CareerAgentEvidence(profile, 1_000);
+        var items = evidence.Read(0, 8_000).Items;
+        var id = items.Single(item => item.Text == fact).Id;
+        var skill = new CareerSkill(" Sound  preservation ", " Collection\tcare ", [id]);
+        var draft = new CareerResumeDraft(new("Archivist", [items.Single(item => item.Text == "Archivist").Id]),
+            new(fact, [id]), [new(" ", " ", []), skill, skill with { Text = "Sound preservation" }],
+            null, null, null, null, null);
+        var saved = CareerAgentArtifacts.Assemble(draft, null, profile, evidence, "", null, false, []);
+        Assert.Equal("Sound preservation", Assert.Single(saved.TechnicalSkills));
+        Assert.Equal("Collection care", saved.SkillCategories["Sound preservation"]);
+        Assert.StartsWith("cv-", Assert.Single(saved.SupportingEvidence["skills:1"]));
+    }
+
+    [Fact]
+    public void OverviewAndImportedSectionsShareEvidenceWithoutRepeatingItsText()
+    {
+        const string fact = "Cataloged recordings.";
+        var profile = Profile("Archivist", fact, false);
+        profile.ImportReviewSections.Add(new("Preserved section heading", [fact], true));
+        var evidence = new CareerAgentEvidence(profile, 1_000);
+        var overview = evidence.ReadOverview(3_200);
+        var overviewFact = Assert.Single(overview.Items, item => item.Text == fact);
+        var detailed = evidence.Read(0, 30_000);
+        Assert.DoesNotContain(detailed.Items, item => item.Text == fact);
+        var imported = Assert.Single(detailed.Items, item => item.Section.Contains("Preserved section heading", StringComparison.Ordinal));
+        Assert.Equal(overviewFact.Id, imported.ReferenceId);
+        Assert.False(imported.Verified);
+        Assert.Equal(fact, Assert.Single(evidence.Read(0, 3_200, overviewFact.Id).Items).Text);
+    }
+
+    [Fact]
+    public void ResumeWordLimitIsIndependentOfSkillValidation()
+    {
+        const string fact = "Cataloged recordings.";
+        var profile = Profile("Archivist", fact, false);
+        var evidence = new CareerAgentEvidence(profile, 1_000);
+        var items = evidence.Read(0, 8_000).Items;
+        var id = items.Single(item => item.Text == fact).Id;
+        var draft = new CareerResumeDraft(new("Archivist", [items.Single(item => item.Text == "Archivist").Id]),
+            new(string.Join(" ", Enumerable.Repeat("record", 200)), [id]), null, null,
+            Enumerable.Range(0, 4).Select(_ => new CareerStatement(string.Join(" ", Enumerable.Repeat("archive", 85)), [id])).ToArray(),
+            "concise", null, null);
+        var error = Assert.Throws<CareerToolException>(() => CareerAgentArtifacts.Assemble(draft, null, profile, evidence, "", null, false, []));
+        Assert.Equal("resume_length_exceeded", error.Error.Code);
+        Assert.Equal(500, error.Error.Limit!.Maximum);
+        Assert.True(error.Error.Limit.Actual > 500);
+    }
+
+    [Fact]
+    public void SkillsOnlyRepairCannotOverwriteOtherSections()
+    {
+        var draft = new CareerResumeDraft(null, new("Original summary", ["e1"]), [], null, null, null, null, null);
+        var pending = new CareerPendingDraft(Guid.NewGuid(), draft, null, new("skill_category_required", "Field required.", true, ["skills.0.category"]));
+        var repair = new CareerResumeRepair(pending.Id, ["skills"], draft with { Summary = new("Changed summary", ["e1"]) });
+        var error = Assert.Throws<CareerToolException>(() => pending.Apply(repair));
+        Assert.Equal("invalid_repair_scope", error.Error.Code);
+        Assert.Equal("Original summary", pending.Content.Summary!.Text);
+    }
+
+    [Fact]
+    public async Task ScopedSkillsRepairSavesTheOriginalDraftWithoutResendingUnrelatedSections()
+    {
+        const string fact = "Cataloged recordings during a public archive placement.";
+        const string summary = "Preserves access to audiovisual collections through documented archival work.";
+        const string heading = "Archive professional";
+        const string listing = "Archive specialist vacancy.";
+        var profile = Profile("Archivist", fact, false);
+        profile.ImportReviewSections.Add(new("Archive description", [
+            .. Enumerable.Range(0, 24).Select(index => $"Additional archive exhibit number {index}. " +
+                string.Join(" ", Enumerable.Repeat("Collections descriptions preserve their historical and archival context.", 10)))
+        ], true));
+        await using var app = await CareerTestApp.StartAsync(profile);
+        app.Provider.Next = request =>
+        {
+            if (Observe(request, "repair_resume_draft") is { } saved)
+            {
+                Assert.True(saved.GetProperty("ok").GetBoolean());
+                return Answer("A corrected resume was saved.");
+            }
+            if (Observe(request, "save_resume") is { } failed)
+            {
+                Assert.Equal("skill_category_required", failed.GetProperty("code").GetString());
+                Assert.Equal("skills.0.category", failed.GetProperty("fields")[0].GetString());
+                Assert.Equal("skills", failed.GetProperty("repairableFields")[0].GetString());
+                var continuation = Assert.Single(request.History.OfType<AiUserMessage>(), message => message.Text.Contains("\"affected\"", StringComparison.Ordinal));
+                Assert.DoesNotContain(summary, continuation.Text);
+                Assert.DoesNotContain(heading, continuation.Text);
+                using var envelope = JsonDocument.Parse(continuation.Text);
+                var draft = envelope.RootElement.GetProperty("draft");
+                var factId = draft.GetProperty("evidence").EnumerateArray().First(item => item.GetProperty("text").GetString() == fact).GetProperty("id").GetString()!;
+                return Calls(Call("repair_resume_draft", new CareerResumeRepair(failed.GetProperty("draftId").GetGuid(), ["skills"],
+                    new(null, null, [new("Audiovisual cataloging", "Sound collection stewardship", [factId])], null, null, null, null, null))));
+            }
+            if (Observe(request, "read_master_cv") is not { } source)
+                return Calls(Call("read_master_cv", new { offset = 0 }), Call("get_job_description", new { offset = 0 }));
+            var context = source.GetProperty("data");
+            Assert.Equal(JsonValueKind.Null, context.GetProperty("page").GetProperty("nextOffset").ValueKind);
+            var id = FindEvidence(context, fact);
+            return Calls(Call("save_resume", new CareerResumeDraft(new(heading, [FindEvidence(context, "Archivist")]),
+                new(summary, [id]), [new("Audiovisual cataloging", "", [id])], null, null, "concise", null, null)));
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Draft a tailored resume.", listing, null, false, []));
+        Assert.Null(result.Error);
+        Assert.Equal("created", result.ResumeStatus);
+        var artifact = await app.Resume(result.Resume!.ResumeId);
+        Assert.Equal(summary, artifact.ProfessionalSummary);
+        Assert.Equal(heading, artifact.ProfessionalTitle);
+        Assert.Equal("Sound collection stewardship", artifact.SkillCategories["Audiovisual cataloging"]);
+        Assert.Equal(1, app.Provider.Executed.Count(tool => tool == "save_resume"));
+        Assert.Equal(1, app.Provider.Executed.Count(tool => tool == "read_master_cv"));
+        var compact = Assert.Single(app.ContextEvents, entry => Equals(entry["CompactionReason"], "scoped_repair"));
+        Assert.True((int)compact["AfterBytes"]! < (int)compact["BeforeBytes"]!);
+        output.WriteLine($"Scoped repair request context: {compact["BeforeBytes"]} bytes before, {compact["AfterBytes"]} bytes after compaction.");
+
+        var oldLimitEvidence = new CareerAgentEvidence(profile, 1_000);
+        var offset = (int?)0;
+        var oldPages = 0;
+        while (offset is int position)
+        {
+            offset = oldLimitEvidence.Read(position, 12_000).NextOffset;
+            oldPages++;
+        }
+        Assert.True(oldPages > 1);
+        output.WriteLine($"Same synthetic evidence with the prior 12,000-byte page cap: {oldPages} pages. With the new detailed read: 1 page.");
+    }
+
+    [Fact]
+    public async Task SourceReadsPreserveACompletionReserve()
+    {
+        var profile = Profile("Teacher", "Mentored students.", false);
+        await using var app = await CareerTestApp.StartAsync(profile, settings: new()
+        {
+            ["CareerAgent:MaxInputTokens"] = "20000",
+            ["CareerAgent:CompletionInputReserve"] = "7000"
+        });
+        app.Provider.ReportedInput = 12_000;
+        app.Provider.Next = request =>
+        {
+            if (ToolResult(request, "read_master_cv") is not { } source)
+            {
+                app.Provider.ReportedInput = 2_000;
+                return Calls(Call("read_master_cv", new { offset = 0 }));
+            }
+            Assert.True(source.GetProperty("contextLimitReached").GetBoolean());
+            Assert.Empty(source.GetProperty("page").GetProperty("items").EnumerateArray());
+            return Answer("I need a more focused evidence request.");
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Read my Master CV.", null, null, false, []));
+        Assert.Null(result.Error);
+        var limited = Assert.Single(app.BudgetEvents, entry => Equals(entry["AdmissionReason"], "completion_reserve"));
+        Assert.Equal(0, limited["AllowedBytes"]);
+        Assert.Equal(2, app.Provider.Calls);
+    }
+
     [Fact]
     public async Task IdenticalInvalidArgumentsAreBlockedEvenIfPropertyOrderChanges()
     {
@@ -630,6 +819,8 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         public ConcurrentQueue<IReadOnlyDictionary<string, object?>> Entries { get; } = new();
         public ConcurrentQueue<IReadOnlyDictionary<string, object?>> ProviderRequests { get; } = new();
         public ConcurrentQueue<IReadOnlyDictionary<string, object?>> ToolExecutions { get; } = new();
+        public ConcurrentQueue<IReadOnlyDictionary<string, object?>> ContextEvents { get; } = new();
+        public ConcurrentQueue<IReadOnlyDictionary<string, object?>> BudgetEvents { get; } = new();
         public ILogger CreateLogger(string categoryName) => categoryName.EndsWith(nameof(CareerAgentService), StringComparison.Ordinal)
             ? this : NullLogger.Instance;
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
@@ -645,6 +836,10 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
                 ProviderRequests.Enqueue(entry);
             else if (entry.ContainsKey("ToolOrder"))
                 ToolExecutions.Enqueue(entry);
+            else if (entry.ContainsKey("CompactionReason"))
+                ContextEvents.Enqueue(entry);
+            else if (entry.ContainsKey("AdmissionReason"))
+                BudgetEvents.Enqueue(entry);
         }
         public void Dispose() { }
     }
@@ -657,6 +852,8 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> Traces => trace.Entries;
         public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> ProviderRequests => trace.ProviderRequests;
         public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> ToolExecutions => trace.ToolExecutions;
+        public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> ContextEvents => trace.ContextEvents;
+        public IReadOnlyCollection<IReadOnlyDictionary<string, object?>> BudgetEvents => trace.BudgetEvents;
 
         public static async Task<CareerTestApp> StartAsync(CandidateProfile? profile, bool enabled = true, bool failProfileRead = false,
             IAiModelProvider? wireProvider = null, bool rejectResumeSave = false, Dictionary<string, string>? settings = null)

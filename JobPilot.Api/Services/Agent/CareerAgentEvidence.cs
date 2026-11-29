@@ -4,18 +4,22 @@ using JobPilot.Api.Models;
 
 namespace JobPilot.Api.Services.Agent;
 
-internal sealed record CareerEvidenceItem(string Id, string Section, string Text, bool Verified, int? RoleIndex);
+internal sealed record CareerEvidenceItem(string Id, string Section, string Text, bool Verified, int? RoleIndex,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? ReferenceId = null);
 internal sealed record CareerEvidencePage(IReadOnlyList<CareerEvidenceItem> Items, int? NextOffset);
 
 internal sealed class CareerAgentEvidence
 {
     private readonly List<CareerEvidenceItem> items = [];
     private readonly Dictionary<string, CareerEvidenceItem> byId;
+    private readonly Dictionary<string, string> persistent = new(StringComparer.Ordinal);
     private readonly HashSet<string> supplied = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> structuredText = new(StringComparer.Ordinal);
+    private readonly HashSet<string> identities = new(StringComparer.Ordinal);
 
     public CareerAgentEvidence(CandidateProfile profile, int pageSize)
     {
-        void Add(string section, string? text, bool verified = true, int? role = null)
+        void Add(string section, string? text, bool verified = true, int? role = null, bool imported = false)
         {
             if (string.IsNullOrWhiteSpace(text))
                 return;
@@ -33,7 +37,17 @@ internal sealed class CareerAgentEvidence
                 var end = Math.Min(offset + pageSize, text.Length);
                 if (end < text.Length && char.IsHighSurrogate(text[end - 1]))
                     end--;
-                items.Add(new($"{id}-{offset}", section, text[offset..end], verified, role));
+                var persistentId = $"{id}-{offset}";
+                if (identities.Add(persistentId))
+                {
+                    var alias = $"e{items.Count + 1}";
+                    var excerpt = text[offset..end];
+                    var reference = imported ? structuredText.GetValueOrDefault(excerpt.Trim()) : null;
+                    items.Add(new(alias, section, reference is null ? excerpt : "", verified, role, reference));
+                    persistent.Add(alias, persistentId);
+                    if (!imported && verified)
+                        structuredText.TryAdd(excerpt.Trim(), alias);
+                }
                 offset = end;
             }
         }
@@ -89,7 +103,7 @@ internal sealed class CareerAgentEvidence
         {
             // Imported review text provides discovery context. Only the confirmed profile projection supports saved facts.
             foreach (var line in section.Lines ?? [])
-                Add("Imported sections / " + section.Heading, line, verified: false);
+                Add("Imported sections / " + section.Heading, line, verified: false, imported: true);
         }
         byId = items.DistinctBy(item => item.Id).ToDictionary(item => item.Id, StringComparer.Ordinal);
     }
@@ -98,23 +112,47 @@ internal sealed class CareerAgentEvidence
     public bool HasVerifiedCareerContent { get; }
     public int Count => items.Count;
 
-    public CareerEvidencePage Read(int offset, int limit, int end)
+    public CareerEvidencePage ReadOverview(int limit)
+    {
+        var structured = items.Take(ProfileCount);
+        var selected = structured.GroupBy(item => item.Section)
+            .Select(group => group.First()).Concat(structured).DistinctBy(item => item.Id);
+        return ReadPage(selected, 0, limit, includePreviouslyRead: false) with { NextOffset = null };
+    }
+
+    public CareerEvidencePage Read(int offset, int limit, string? focus = null)
+    {
+        var filtered = focus is null ? items : items.Where(item => item.Id.Equals(focus, StringComparison.OrdinalIgnoreCase) ||
+            item.Section.Contains(focus, StringComparison.OrdinalIgnoreCase) || item.Text.Contains(focus, StringComparison.OrdinalIgnoreCase));
+        return ReadPage(filtered.Skip(offset), offset, limit, includePreviouslyRead: focus is not null);
+    }
+
+    public CareerEvidenceItem[] ForRepair(IEnumerable<string> ids, int limit) =>
+        ReadPage(ids.Where(id => id is not null && supplied.Contains(id)).Distinct(StringComparer.Ordinal).Select(id => byId[id]),
+            0, limit, includePreviouslyRead: true).Items.ToArray();
+
+    public string[] PersistentIds(IEnumerable<string> ids) => ids.Select(id => persistent[id]).ToArray();
+
+    private CareerEvidencePage ReadPage(IEnumerable<CareerEvidenceItem> candidates, int offset, int limit, bool includePreviouslyRead)
     {
         var page = new List<CareerEvidenceItem>();
         var size = 64;
-        for (; offset < end; offset++)
+        foreach (var item in candidates)
         {
-            var item = items[offset];
-            if (supplied.Contains(item.Id))
+            if (!includePreviouslyRead && supplied.Contains(item.Id))
+            {
+                offset++;
                 continue;
+            }
             var length = JsonSerializer.SerializeToElement(item, JsonSerializerOptions.Web).GetRawText().Length + 1;
             if (size + length > limit)
-                break;
+                return new(page, offset);
             size += length;
             supplied.Add(item.Id);
             page.Add(item);
+            offset++;
         }
-        return new(page, offset < end ? offset : null);
+        return new(page, null);
     }
 
     public CareerEvidenceItem[] Resolve(string[]? ids, int? roleIndex = null, string field = "evidenceIds")
@@ -143,10 +181,12 @@ internal sealed class CareerAgentEvidence
 }
 
 internal sealed record CareerToolError(string Code, string Message, bool Retryable, string[] Fields,
-    string? Prerequisite = null, string? Recovery = null);
+    string? Prerequisite = null, string? Recovery = null, CareerToolLimit? Limit = null);
+
+internal sealed record CareerToolLimit(int Maximum, int Actual, string Unit);
 
 internal sealed class CareerToolException(string message, string code = "validation_failed", bool Retryable = true,
-    string[]? Fields = null, string? Prerequisite = null, string? Recovery = null) : Exception(message)
+    string[]? Fields = null, string? Prerequisite = null, string? Recovery = null, CareerToolLimit? Limit = null) : Exception(message)
 {
-    public CareerToolError Error { get; } = new(code, message, Retryable, Fields ?? [], Prerequisite, Recovery);
+    public CareerToolError Error { get; } = new(code, message, Retryable, Fields ?? [], Prerequisite, Recovery, Limit);
 }

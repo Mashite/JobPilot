@@ -11,6 +11,7 @@ internal sealed record CareerRoleDraft(int RoleIndex, CareerStatement[] Highligh
 internal sealed record CareerResumeDraft(CareerStatement? Headline, CareerStatement? Summary, CareerSkill[]? Skills,
     CareerRoleDraft[]? Experience, CareerStatement[]? Projects, string? Format, string? TargetTitle, string? TargetEmployer);
 internal sealed record CareerRevision(Guid ResumeId, CareerResumeDraft Changes);
+internal sealed record CareerResumeRepair(Guid DraftId, string[] Fields, CareerResumeDraft Changes);
 internal sealed record CareerQualification(string Requirement, string ListingExcerpt, string Importance,
     string Group, string Status, string Explanation, string[] EvidenceIds);
 internal sealed record CareerAssessment(string RoleTitle, string Overview, CareerQualification[] Qualifications);
@@ -18,6 +19,9 @@ internal sealed record CareerGroundedClaim(string Claim, string[] Sources);
 
 internal static partial class CareerAgentArtifacts
 {
+    public const int SkillNameLimit = 120;
+    public const int CategoryLimit = 80;
+
     public static GeneratedResume Assemble(CareerResumeDraft draft, GeneratedResume? baseline, CandidateProfile profile,
         CareerAgentEvidence evidence, string listing, string? format, bool includeContact, List<CareerGroundedClaim> checks)
     {
@@ -66,7 +70,7 @@ internal static partial class CareerAgentArtifacts
             text = Whitespace().Replace(text, " ").Trim();
             var sources = evidence.Resolve(statement!.EvidenceIds, roleIndex, field + ".evidenceIds").Select(item => item.Text).ToArray();
             AddClaim(text, sources, checks, field: field + ".text");
-            resume.SupportingEvidence[key] = statement.EvidenceIds;
+            resume.SupportingEvidence[key] = evidence.PersistentIds(statement.EvidenceIds);
             return text;
         }
 
@@ -85,15 +89,11 @@ internal static partial class CareerAgentArtifacts
         }
         if (draft.Skills is { } skills)
         {
-            if (skills.Length > budget.Skills ||
-                skills.Any(skill => skill is null || !ValidText(skill.Text, 120) || !ValidText(skill.Category, 80)) ||
-                skills.Select(skill => skill.Text.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).Count() != skills.Length)
-                throw new CareerToolException("Supply distinct skills with short, nonempty category labels within the length budget.",
-                    "invalid_skills", Fields: ["skills", "skills.category"]);
+            var normalized = NormalizeSkills(skills, budget);
             ClearEvidence("skills:");
-            resume.TechnicalSkills = skills.Select((skill, index) =>
-                Write(new(skill.Text, skill.EvidenceIds), $"skills:{index}", 120)).ToList();
-            resume.SkillCategories = skills.ToDictionary(skill => skill.Text.Trim(), skill => skill.Category.Trim());
+            resume.TechnicalSkills = normalized.Select(item =>
+                Write(new(item.Skill.Text, item.Skill.EvidenceIds), $"skills:{item.Index}", SkillNameLimit)).ToList();
+            resume.SkillCategories = normalized.ToDictionary(item => item.Skill.Text, item => item.Skill.Category);
         }
         if (draft.Experience is { } experience)
         {
@@ -126,9 +126,56 @@ internal static partial class CareerAgentArtifacts
             [], [], resume.IncludeContact, checkSummary: false, checkExperience: false);
         if (quality.Errors.Count > 0)
             throw new CareerToolException(quality.Errors[0], "resume_length_exceeded", Fields: ["format", "headline", "summary", "experience", "projects"],
-                Recovery: "Shorten the draft within the requested format while preserving factual evidence.");
+                Recovery: "Shorten the draft within the requested format while preserving factual evidence.",
+                Limit: new(budget.MaxWords, quality.WordCount, "words"));
         resume.Quality = quality;
         return resume;
+    }
+
+    private static List<(CareerSkill Skill, int Index)> NormalizeSkills(CareerSkill[] skills, ResumeBudget budget)
+    {
+        var results = new List<(CareerSkill Skill, int Index)>();
+        var names = new Dictionary<string, (CareerSkill Skill, int Index)>(StringComparer.OrdinalIgnoreCase);
+        for (var index = 0; index < skills.Length; index++)
+        {
+            var skill = skills[index];
+            if (skill is null || string.IsNullOrWhiteSpace(skill.Text) && string.IsNullOrWhiteSpace(skill.Category) &&
+                skill.EvidenceIds is null or { Length: 0 })
+                continue;
+            var name = Label(skill.Text, "name", "text", SkillNameLimit, index);
+            var category = Label(skill.Category, "category", "category", CategoryLimit, index);
+            var entry = skill with { Text = name, Category = category };
+            if (names.TryGetValue(name, out var previous))
+            {
+                if (previous.Skill.Text == name && previous.Skill.Category == category &&
+                    (previous.Skill.EvidenceIds ?? []).Order(StringComparer.Ordinal).SequenceEqual((skill.EvidenceIds ?? []).Order(StringComparer.Ordinal)))
+                    continue;
+                throw new CareerToolException("Two entries use the same skill name with different spelling, grouping, or evidence.",
+                    "duplicate_skill_name", Fields: [$"skills.{previous.Index}.text", $"skills.{index}.text"],
+                    Recovery: "Keep distinct qualifications separate. If they are one qualification, choose its label and preserve the supporting citations.");
+            }
+            names.Add(name, (entry, index));
+            results.Add((entry, index));
+        }
+        if (results.Count > budget.Skills)
+            throw new CareerToolException($"The {budget.Name} format allows at most {budget.Skills} skills. The draft has {results.Count}.",
+                "skill_count_exceeded", Fields: ["skills"], Recovery: "Keep the most relevant skills for this role.",
+                Limit: new(budget.Skills, results.Count, "entries"));
+        return results;
+    }
+
+    private static string Label(string? value, string codePart, string property, int limit, int index)
+    {
+        var fields = new[] { $"skills.{index}.{property}" };
+        if (string.IsNullOrWhiteSpace(value))
+            throw new CareerToolException($"The skill {codePart} is required.", $"skill_{codePart}_required", Fields: fields);
+        if (value.Any(character => char.IsControl(character) && character is not ('\r' or '\n' or '\t')))
+            throw new CareerToolException("Remove control characters from the skill label.", $"skill_{codePart}_invalid", Fields: fields);
+        var normalized = Whitespace().Replace(value.Trim(), " ");
+        if (normalized.Length > limit)
+            throw new CareerToolException($"The skill {codePart} must be at most {limit} characters.", $"skill_{codePart}_too_long",
+                Fields: fields, Limit: new(limit, normalized.Length, "characters"));
+        return normalized;
     }
 
     public static void Validate(CareerAssessment analysis, string listing, CareerAgentEvidence evidence, List<CareerGroundedClaim> checks)

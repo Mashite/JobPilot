@@ -54,5 +54,6 @@ internal static class CareerAgentContext
         _ => "other"
     };
 
-    public static bool IsArtifactWrite(string tool) => tool is "save_resume" or "save_resume_revision" or "save_job_analysis";
+    public static bool IsResumeWrite(string tool) => tool is "save_resume" or "save_resume_revision" or "repair_resume_draft";
+    public static bool IsArtifactWrite(string tool) => IsResumeWrite(tool) || tool == "save_job_analysis";
 }
