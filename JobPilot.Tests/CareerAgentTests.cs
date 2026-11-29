@@ -69,6 +69,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         var initialRequest = new CareerAgentRequest("Create a tailored one-page resume.", listing, "concise", false, []);
         var first = await app.Send(conversation, initialOperation, initialRequest);
         Assert.Null(first.Error);
+        Assert.Null(first.Document);
         Assert.Equal(1, first.Resume!.Version);
         var original = await app.Resume(first.Resume.ResumeId);
         Assert.Equal(label, original.SkillCategories[skill]);
@@ -94,6 +95,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         var revision = await app.Send(conversation, Guid.NewGuid(), new("Rewrite only the summary.", null, null, true,
             [new("user", "Create an initial draft."), new("assistant", "The draft is saved.")]));
         Assert.Null(revision.Error);
+        Assert.Null(revision.Document);
         Assert.Equal(2, revision.Resume!.Version);
         var updated = await app.Resume(revision.Resume.ResumeId);
         Assert.Equal($"{skill}. {fact}", updated.ProfessionalSummary);
@@ -115,11 +117,12 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         Assert.Equal(label, (await app.Resume(manualCard.ResumeId)).SkillCategories[skill]);
         Assert.Equal(3, manualCard.Version);
 
+        const string exportMessage = "Export my latest resume.";
         app.Provider.Next = request => ToolResult(request, "export_resume") is null
-            ? Calls(Call("export_resume", new { version = (int?)null })) : Answer("The DOCX is ready.");
+            ? Calls(ExportCall(exportMessage)) : Answer("The DOCX is ready.");
         var exportStart = app.Provider.Executed.Count;
         var exportId = Guid.NewGuid();
-        var exportRequest = new CareerAgentRequest("Export my latest resume.", null, null, true, []);
+        var exportRequest = new CareerAgentRequest(exportMessage, null, null, true, []);
         var exported = await app.Send(conversation, exportId, exportRequest);
         Assert.Null(exported.Error);
         Assert.Equal(["export_resume"], app.Provider.Executed.Skip(exportStart));
@@ -127,6 +130,75 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         Assert.Contains(label, document.MainDocumentPart!.Document!.InnerText);
         Assert.Contains(editable.ProfessionalSummary, document.MainDocumentPart.Document.InnerText);
         Assert.NotNull((await app.Send(conversation, exportId, exportRequest)).Document);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task CompletedSavePreservesTheCurrentGoalAcrossCompaction(bool requestedExport, bool attemptWithoutRequest)
+    {
+        const string edit = "export it as Word.";
+        const string listing = "Opening for an archive specialist.";
+        const string fact = "Cataloged recordings for public access.";
+        var goal = requestedExport ? "Create a tailored resume and " + edit : "Create a tailored resume.";
+        var profile = Profile("Archivist", fact, false);
+        profile.ImportReviewSections.Add(new("Synthetic archive context",
+            [.. Enumerable.Range(1, 20).Select(index => $"Item {index}. " + new string('x', 650))], true));
+        await using var app = await CareerTestApp.StartAsync(profile);
+        Guid artifactId = Guid.Empty;
+        app.Provider.Next = request =>
+        {
+            Assert.Contains("When the goal is complete, stop calling tools", request.Instructions);
+            Assert.Contains("Export is a separate outcome", request.Instructions);
+            if (Observe(request, "export_resume") is { } exported)
+            {
+                var data = exported.GetProperty("data");
+                Assert.Equal(requestedExport ? "exported" : "request_required", data.GetProperty("status").GetString());
+                Assert.Equal(requestedExport, data.GetProperty("exported").GetBoolean());
+                if (requestedExport)
+                {
+                    Assert.Equal(artifactId, data.GetProperty("resumeId").GetGuid());
+                    Assert.Equal(1, data.GetProperty("version").GetInt32());
+                    Assert.Equal("docx", data.GetProperty("format").GetString());
+                }
+                return Answer(requestedExport ? "Saved Version 1 and exported the DOCX." : "Saved Version 1.");
+            }
+            if (Observe(request, "save_resume") is { } saved)
+            {
+                var saveData = saved.GetProperty("data");
+                Assert.Equal("saved", saveData.GetProperty("status").GetString());
+                Assert.Equal("concise", saveData.GetProperty("format").GetString());
+                Assert.Equal(1, saveData.GetProperty("version").GetInt32());
+                artifactId = saveData.GetProperty("resumeId").GetGuid();
+                var context = Assert.Single(request.History.OfType<AiUserMessage>(), message =>
+                    message.Text.StartsWith("{\"context\":", StringComparison.Ordinal));
+                var currentRequest = Assert.Single(request.History.OfType<AiUserMessage>(), message =>
+                    message.Text.StartsWith("{\"message\":", StringComparison.Ordinal));
+                using var original = JsonDocument.Parse(currentRequest.Text);
+                using var compacted = JsonDocument.Parse(context.Text);
+                Assert.Equal(goal, original.RootElement.GetProperty("message").GetString());
+                var progress = compacted.RootElement.GetProperty("completed");
+                Assert.Equal(artifactId, progress.GetProperty("savedResume").GetProperty("resumeId").GetGuid());
+                Assert.Equal(JsonValueKind.Null, progress.GetProperty("exportedResumeId").ValueKind);
+                Assert.Contains(compacted.RootElement.GetProperty("sourcesRead").EnumerateArray(),
+                    item => item.GetString() == "read_master_cv");
+                return requestedExport || attemptWithoutRequest ? Calls(ExportCall(edit)) : Answer("Saved Version 1.");
+            }
+            if (ToolResult(request, "read_master_cv") is not { } evidence)
+                return Calls(Call("read_master_cv", new { offset = 0 }), Call("get_job_description", new { offset = 0 }));
+            return Calls(Call("save_resume", new CareerResumeDraft(new("Archivist", [FindEvidence(evidence, "Archivist")]),
+                new(fact, [FindEvidence(evidence, fact)]), null, null, null, "concise", null, null)));
+        };
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new(goal, listing, "concise", false, []));
+        Assert.Null(result.Error);
+        Assert.Equal("created", result.ResumeStatus);
+        Assert.Equal(artifactId, result.Resume!.ResumeId);
+        Assert.Equal(requestedExport, result.Document is not null);
+        Assert.Equal(requestedExport ? "Saved Version 1 and exported the DOCX." : "Saved Version 1.", result.Message);
+        Assert.Equal(3 + (requestedExport || attemptWithoutRequest ? 1 : 0), app.ToolExecutions.Count);
+        Assert.Equal(4 + (requestedExport || attemptWithoutRequest ? 1 : 0), app.Provider.Calls);
+        Assert.Contains(app.ContextEvents, item => Equals(item["CompactionReason"], "saved_artifact"));
     }
 
     [Fact]
@@ -643,10 +715,10 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
                 return Calls(Call("get_candidate_profile", new { offset = 0 }));
             return Calls(Call("save_resume", new CareerResumeDraft(new("Teacher", [FindEvidence(evidence, "Teacher")]),
                 new("Mentored students.", [FindEvidence(evidence, "Mentored students.")]), null, null, null, null, null, null)),
-                Call("export_resume", new { version = (int?)null }));
+                ExportCall("export it."));
         };
         var conversation = Guid.NewGuid();
-        var result = await app.Send(conversation, Guid.NewGuid(), new("Save a resume.", null, null, false, []));
+        var result = await app.Send(conversation, Guid.NewGuid(), new("Save a resume and export it.", null, null, false, []));
         Assert.Equal("persistence_failed", result.ResumeStatus);
         Assert.Contains("could not be saved", result.Error);
         Assert.Null(result.Message);
@@ -722,6 +794,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         const string unsupported = "Holds a professional preservation license.";
         const string paraphrase = "Made recordings accessible and taught volunteers how to handle them.";
         const string capability = "Collection access and practical training";
+        const string exportMessage = "Save and export a resume.";
         var profile = Profile("Archivist", fact, true);
         profile.Experiences[0].Achievements = [companion, irrelevant];
         await using var app = await CareerTestApp.StartAsync(profile);
@@ -750,7 +823,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
             if (Observe(request, "export_resume") is { } export && export.GetProperty("ok").GetBoolean())
                 return Answer("Saved and exported the corrected resume.");
             if (Observe(request, "repair_resume_draft") is not null)
-                return Calls(Call("export_resume", new { version = (int?)null }));
+                return Calls(ExportCall(exportMessage));
             if (Observe(request, "save_resume") is { } failure)
             {
                 var issue = failure.GetProperty("issues")[0];
@@ -758,7 +831,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
                 Assert.Equal(unsupported, issue.GetProperty("statement").GetString());
                 Assert.Equal("summary", failure.GetProperty("repairableFields")[0].GetString());
                 if (Observe(request, "export_resume") is not { } blockedExport)
-                    return Calls(Call("export_resume", new { version = (int?)null }));
+                    return Calls(ExportCall(exportMessage));
                 Assert.Equal("draft_not_saved", blockedExport.GetProperty("code").GetString());
                 Assert.Equal(failure.GetProperty("draftId").GetGuid(), blockedExport.GetProperty("draftId").GetGuid());
                 var ids = issue.GetProperty("evidenceIds").Deserialize<string[]>(Json)!;
@@ -771,7 +844,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
             return Calls(Call("save_resume", new CareerResumeDraft(new("Archivist", [FindEvidence(evidence, "Archivist")]),
                 new(unsupported, idsForWork), [new(capability, "Archive operations", idsForWork)], null, null, null, null, null)));
         };
-        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new("Save and export a resume.", null, null, false, []));
+        var result = await app.Send(Guid.NewGuid(), Guid.NewGuid(), new(exportMessage, null, null, false, []));
         Assert.Null(result.Error);
         Assert.NotNull(result.Document);
         var artifact = await app.Resume(result.Resume!.ResumeId);
@@ -785,6 +858,9 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
         Assert.Equal(200, operation["VerificationOutputTokens"]);
         Assert.Equal(app.Provider.Calls * 700, operation["InputTokens"]);
         Assert.Equal(app.Provider.Calls * 100, operation["OutputTokens"]);
+        Assert.Equal(app.Provider.Calls - 2, operation["AgentLoopCalls"]);
+        Assert.Equal((app.Provider.Calls - 2) * 700, operation["AgentLoopInputTokens"]);
+        Assert.Equal((app.Provider.Calls - 2) * 100, operation["AgentLoopOutputTokens"]);
         Assert.Equal(2, app.ProviderRequests.Count(item => Equals(item["Purpose"], "verification")));
         Assert.Contains(app.ContextEvents, item => Equals(item["CompactionReason"], "scoped_repair"));
         Assert.DoesNotContain(unsupported, string.Join(" ", app.ToolExecutions.SelectMany(item => item.Values)));
@@ -841,7 +917,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
                 return Calls(Call("get_resume", new { version = 1 }));
             Assert.Equal(saved.Resume.ResumeId, found.GetProperty("resumeId").GetGuid());
             if (ToolResult(request, "export_resume") is not { } exported)
-                return Calls(Call("export_resume", new { version = 1 }));
+                return Calls(ExportCall("export Version 1.", 1));
             Assert.Equal(saved.Resume.ResumeId, exported.GetProperty("resumeId").GetGuid());
             return Answer("Here is Version 1 and its DOCX.");
         };
@@ -924,6 +1000,7 @@ public sealed class CareerAgentTests(ITestOutputHelper output)
     }
 
     private static AiToolCall Call(string name, object arguments) => new(name, JsonSerializer.SerializeToElement(arguments, Json));
+    private static AiToolCall ExportCall(string quote, int? version = null) => Call("export_resume", new { version, requestExcerpt = quote });
     private static AiAssistantMessage Calls(params AiToolCall[] calls) => new("", calls);
     private static AiAssistantMessage Answer(string text) => new(text, []);
 

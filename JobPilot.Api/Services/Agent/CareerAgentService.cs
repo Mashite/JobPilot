@@ -30,7 +30,10 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
     private static readonly string AvailableTools = string.Join(", ", CareerAgentTools.Catalog.Select(tool => tool.Name));
     private const string Instructions = """
         You are a personal career assistant. Understand the user's goal and professional context in any field.
-        Decide which tools are needed. Answer simple questions directly, and ask a focused question when material facts are missing.
+        Use only tools necessary for the current user request. After a successful tool result, check which requested outcomes remain.
+        When the goal is complete, stop calling tools and give a concise final response with the result. You may offer optional next
+        steps without executing them. Reuse completed reads and retrieve more information only for a concrete remaining need.
+        Answer simple questions directly. Ask a focused question when material facts are missing.
         JobPilot stores the candidate's Master CV independently of chat. For questions about the candidate's own career,
         check get_candidate_profile or read_master_cv for saved knowledge, even in a new chat with no listing, resume, or attachments.
         Ask for a new import only after a tool reports that the profile is missing. For incomplete information, use what is available
@@ -42,7 +45,9 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
         IDs returned by context tools in this turn. Keep claims, dates, qualifications, credentials and metrics grounded.
         A resume can be drafted without an assessment. Read the active resume before revising, and submit only the fields requested.
         Available formats are concise (one-page target), standard, and detailed. Respect the requested scope, length and contact preference.
-        Save or export only to fulfill the user's request. A draft ID is unsaved. Export requires a persisted resume.
+        Creating or revising a resume includes saving it. Export is a separate outcome. Use export only when the current request
+        explicitly asks for, clearly intends, or confirms a downloadable document. Quote the words that express that request.
+        A draft ID is unsaved. Export requires a persisted resume.
         If current draft validation fails, correct the reported claims or explain the failure. Do not export the failed draft.
         Report a save or export only after the corresponding tool succeeds.
         For a retryable tool error, use its fields and recovery instructions to correct the request. Do not repeat a failed call unchanged
@@ -70,6 +75,7 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
         byte[]? document = null;
         var calls = 0;
         var verificationCalls = 0;
+        int? agentInput = null, agentOutput = null;
         int? verificationInput = null, verificationOutput = null;
         var estimatedInput = 0;
         var estimatedOutput = 0;
@@ -206,7 +212,8 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                         if (repeated.TryGetValue(callKey, out var result))
                         {
                             var reused = CareerAgentContext.ToolSource(toolName) == "other"
-                                ? result : Element(new { ok = true, alreadyReturned = true });
+                                ? result : Element(new { ok = true, status = "already_read", alreadyReturned = true,
+                                    message = "This source was read earlier in the turn. Retrieve more only for a remaining information need." });
                             history.Add(new AiToolResultMessage(call, reused));
                             failures.Remove(toolName);
                             RecordTool(toolName, "reused", null, inputSize, reused, toolStarted);
@@ -225,8 +232,8 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                         }
                         history.Add(new AiToolResultMessage(call, result));
                         failures.Remove(toolName);
-                        var status = result.GetProperty("data").TryGetProperty("status", out var state) && state.GetString() == "not_found"
-                            ? "not_found" : "ok";
+                        var status = result.GetProperty("data").TryGetProperty("status", out var state) &&
+                            state.GetString() is "not_found" or "request_required" ? state.GetString()! : "ok";
                         RecordTool(toolName, status, null, inputSize, result, toolStarted);
                     }
                     catch (Exception ex) when (ex is CareerToolException or JsonException or DbException or DbUpdateException)
@@ -296,7 +303,15 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                     history.AddRange(initialHistory);
                     continuation = new AiUserMessage(JsonSerializer.Serialize(new
                     {
-                        context = "Prior tool results for this turn. Continue the original request. Failed write arguments were discarded.",
+                        context = "The original user request above still defines the goal. Use the completed actions and prior reads below. If the request is complete, answer now without more tools. Failed write arguments were discarded.",
+                        completed = new
+                        {
+                            savedResume = resume is null ? null : ResumeSaved(resume, resumeStatus),
+                            savedAnalysis = assessment is null ? null : AssessmentSaved(assessment),
+                            exportedResumeId = progress.ExportId
+                        },
+                        sourcesRead = observations.Values.Select(item => item.Tool)
+                            .Where(tool => CareerAgentContext.ToolSource(tool) != "other").Distinct(StringComparer.Ordinal),
                         toolResults = keep.Select(item => new { item.Tool, item.Result }),
                         draft = preview is null ? null : new
                         {
@@ -387,6 +402,13 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                             verificationInput = verificationInput.GetValueOrDefault() + reportedInput;
                         if (output is int reportedOutput)
                             verificationOutput = verificationOutput.GetValueOrDefault() + reportedOutput;
+                    }
+                    else
+                    {
+                        if (input is int reportedInput)
+                            agentInput = agentInput.GetValueOrDefault() + reportedInput;
+                        if (output is int reportedOutput)
+                            agentOutput = agentOutput.GetValueOrDefault() + reportedOutput;
                     }
                     if (input is null)
                         estimatedInput += estimate;
@@ -631,7 +653,7 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                     case "save_job_analysis":
                     {
                         if (assessment is not null)
-                            return new { saved = true, existing = true };
+                            return AssessmentSaved(assessment, existing: true);
                         var draft = Read<CareerAssessment>(call.Arguments);
                         var checks = new List<CareerGroundedClaim>();
                         var evidenceContext = await EvidenceAsync();
@@ -652,7 +674,7 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                         row.Reply = operation.ToString("D");
                         await SaveProgressAsync();
                         assessment = draft;
-                        return new { saved = true };
+                        return AssessmentSaved(assessment);
                     }
                     case "get_resume":
                     {
@@ -672,7 +694,7 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                     case "repair_resume_draft":
                     {
                         if (resume is not null)
-                            return new { saved = true, existing = true, resume.ResumeId, resume.Version };
+                            return ResumeSaved(resume, resumeStatus, existing: true);
                         var revision = call.Name == "save_resume_revision" ? Read<CareerRevision>(call.Arguments) : null;
                         var repair = call.Name == "repair_resume_draft" ? Read<CareerResumeRepair>(call.Arguments) : null;
                         if (repair is not null && (pendingDraft is null || pendingDraft.Id != repair.DraftId || pendingDraft.Error is null))
@@ -746,13 +768,16 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                         foreach (var key in attemptedFailures.Where(pair => pair.Key.StartsWith("export_resume\n", StringComparison.Ordinal)
                             && pair.Value.Code is "draft_not_saved" or "resume_not_found").Select(pair => pair.Key).ToArray())
                             attemptedFailures.Remove(key);
-                        return new { saved = true, resume.ResumeId, resume.Version };
+                        return ResumeSaved(resume, resumeStatus);
                     }
                     case "export_resume":
                     {
-                        if (document is not null)
-                            return new { exported = true, existing = true };
-                        var version = Read<VersionArgument>(call.Arguments).Version;
+                        var export = Read<ExportArgument>(call.Arguments);
+                        if (string.IsNullOrWhiteSpace(export.RequestExcerpt) ||
+                            !request.Message.Contains(export.RequestExcerpt.Trim(), StringComparison.Ordinal))
+                            return new { status = "request_required", exported = false,
+                                message = "No DOCX was generated. Export only if the current user asks for a download, and quote that request." };
+                        var version = export.Version;
                         if (pendingDraft is { Error: not null } && version is null)
                             throw new CareerToolException("The current resume draft failed validation and hasn’t been saved.", "draft_not_saved",
                                 Retryable: false, Fields: ["version"], Prerequisite: "A persisted resume",
@@ -760,16 +785,26 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
                         var row = await VersionAsync(version)
                             ?? throw new CareerToolException("No saved resume version was found to export.", "resume_not_found",
                                 Retryable: false, Fields: ["version"], Prerequisite: "A saved resume");
+                        if (document is not null)
+                        {
+                            if (progress.ExportId != row.Id)
+                                return new { status = "different_resume_already_exported", exported = false,
+                                    message = "This response already contains one DOCX. Request the other version in another turn." };
+                            return Exported(row, existing: true);
+                        }
                         var bytes = documents.Generate(AgentWorkflowService.ReadResume(row)!);
                         progress = progress with { ExportId = row.Id };
                         await SaveProgressAsync();
                         document = bytes;
-                        return new { exported = true, resumeId = row.Id, version = row.ResumeVersion ?? 1 };
+                        return Exported(row);
                     }
                     default:
                         throw new CareerToolException("The requested tool is unavailable.", "tool_not_allowed", Retryable: false);
                 }
             }
+
+            object AssessmentSaved(CareerAssessment saved, bool existing = false) =>
+                new { status = "saved", saved = true, existing, assessmentId = operation, saved.RoleTitle, qualificationCount = saved.Qualifications.Length };
         }
         catch (AiProviderException ex)
         {
@@ -786,11 +821,11 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
         finally
         {
             gate.Active.TryRemove(conversation, out _);
-            logger.LogInformation("Career agent {OperationId} implementation {Implementation} provider {Provider} model {Model} available tools {AvailableTools} requested {RequestedTools} executed {ToolSequence} calls {ProviderCalls} input {InputTokens} output {OutputTokens} duration {DurationMs} retries {RetryCount} outcome {Outcome} estimated unreported input {EstimatedUnreportedInputTokens} estimated unreported output {EstimatedUnreportedOutputTokens} compactions {Compactions} input budget {InputBudget} output budget {OutputBudget} verification calls {VerificationCalls} verification input {VerificationInputTokens} verification output {VerificationOutputTokens}",
+            logger.LogInformation("Career agent {OperationId} implementation {Implementation} provider {Provider} model {Model} available tools {AvailableTools} requested {RequestedTools} executed {ToolSequence} combined calls {ProviderCalls} combined input {InputTokens} combined output {OutputTokens} duration {DurationMs} retries {RetryCount} outcome {Outcome} estimated unreported input {EstimatedUnreportedInputTokens} estimated unreported output {EstimatedUnreportedOutputTokens} compactions {Compactions} input budget {InputBudget} output budget {OutputBudget} agent loop calls {AgentLoopCalls} agent loop input {AgentLoopInputTokens} agent loop output {AgentLoopOutputTokens} verification calls {VerificationCalls} verification input {VerificationInputTokens} verification output {VerificationOutputTokens}",
                 operation, nameof(CareerAgentService), selection.Name, selection.Model, AvailableTools, TraceList(requestedTools),
                 TraceList(tools), calls, metrics.InputTokens, metrics.OutputTokens,
                 Stopwatch.GetElapsedTime(started).TotalMilliseconds, metrics.Retries, outcome, estimatedInput, estimatedOutput, compactions,
-                inputBudget, outputBudget, verificationCalls, verificationInput, verificationOutput);
+                inputBudget, outputBudget, calls - verificationCalls, agentInput, agentOutput, verificationCalls, verificationInput, verificationOutput);
         }
     }
 
@@ -798,6 +833,15 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
         new(Convert.FromHexString(JobRequirementCache.Key($"career-assessment:{conversation:D}")[..32]));
 
     internal static string NormalizeListing(string listing) => listing.Trim().ReplaceLineEndings("\n");
+
+    private static object ResumeSaved(AgentResumeSummary saved, string? versionStatus, bool existing = false) => new
+    {
+        status = "saved", saved = true, existing, versionStatus, saved.ResumeId, saved.Version,
+        saved.Format, saved.TargetJobTitle, saved.WordCount
+    };
+
+    private static object Exported(AgentWorkflowRecord row, bool existing = false) =>
+        new { status = "exported", exported = true, existing, resumeId = row.Id, version = row.ResumeVersion ?? 1, format = "docx" };
 
     private static string TraceToolName(string name) =>
         CareerAgentTools.Catalog.Any(tool => tool.Name == name) ? name : "unknown";
@@ -844,6 +888,7 @@ internal sealed class CareerAgentService(JobPilotDbContext database, CandidatePr
     private static JsonElement Element(object value) => JsonSerializer.SerializeToElement(value, Json);
 
     private sealed record VersionArgument([property: JsonRequired] int? Version);
+    private sealed record ExportArgument([property: JsonRequired] int? Version, string? RequestExcerpt);
     private sealed record OffsetArgument([property: JsonRequired] int Offset);
     private sealed record CvArgument([property: JsonRequired] int Offset, string? Focus);
     private sealed record TurnProgress(string? Message = null, AgentResumeSummary? Resume = null,

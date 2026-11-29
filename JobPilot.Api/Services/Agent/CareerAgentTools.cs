@@ -39,19 +39,20 @@ internal static class CareerAgentTools
             Shape([("offset", Integer), ("focus", OptionalText)])),
         Tool("get_job_description", "Read the current listing. Start at offset 0 and continue at nextOffset.", Shape([("offset", Integer)])),
         Tool("get_job_analysis", "Retrieve a saved assessment for the current job.", Shape([])),
-        Tool("save_job_analysis", "Save a contextual assessment. Use exact listing excerpts and cite returned verified career IDs for supported, transferable, and confirmed gap findings.",
+        Tool("save_job_analysis", "Persist the requested assessment. A successful save completes a request to save an assessment. Cite verified evidence and exact listing excerpts.",
             Shape([("roleTitle", Text), ("overview", Text), ("qualifications", List(Shape([
                 ("requirement", Text), ("listingExcerpt", Text), ("importance", Choice("required", "preferred", "unclear")),
                 ("group", Text), ("status", Choice("supported", "transferable", "unverified", "confirmed_gap")),
                 ("explanation", Text), ("evidenceIds", EvidenceIds)])))])),
         Tool("get_resume", "Read a saved version by number, or null for active. Returns not_found if none exists.", Shape([("version", OptionalInteger)])),
-        Tool("save_resume", "Save the first draft. Headline and summary require {text,evidenceIds}. Skills use {text,category,evidenceIds}. Experience uses {roleIndex,highlights} with verified IDs from that employment role. Projects use {text,evidenceIds}. Use null for unused fields and exact listing text or null for target metadata. JobPilot supplies the name, dates, education and credentials.",
+        Tool("save_resume", "Create and save the first resume. Success completes creation. Export is separate. Headline and summary require {text,evidenceIds}. Skills use {text,category,evidenceIds}. Experience uses {roleIndex,highlights} with verified IDs from that role. Projects use {text,evidenceIds}. Use null for unused fields and exact listing text or null for target metadata. JobPilot supplies the name, dates, education and credentials.",
             Draft(revision: false)),
-        Tool("save_resume_revision", "Save changes to the active resume. Supply its ID, set only requested changes, and use null for unchanged fields. Cite changed claims. Keep target metadata null.",
+        Tool("save_resume_revision", "Save requested changes to the active resume. Success completes revision. Export is separate. Supply the resume ID, cite changed claims, and use null for unchanged fields and target metadata.",
             Shape([("resumeId", Text), ("changes", Draft(revision: true))])),
         Tool("repair_resume_draft", "Apply a scoped correction to the unsaved draft in this turn, then validate and save it. Use the returned draft ID and select only affected fields. Set all other fields in changes to null.",
             Shape([("draftId", Text), ("fields", List(Choice(CareerPendingDraft.Sections))), ("changes", Draft(revision: true))])),
-        Tool("export_resume", "Render a persisted resume in this conversation as DOCX. Use null for the active saved version. A draft ID or failed save cannot be exported. Use an explicit version to export an earlier saved version.", Shape([("version", OptionalInteger)]))
+        Tool("export_resume", "Create a downloadable DOCX only when the current user request asks for or confirms a download. Creating, saving, and revising alone do not request export. Quote the words that express or confirm that outcome. Use null for the active saved version or a number for an earlier saved version.",
+            Shape([("version", OptionalInteger), ("requestExcerpt", Text)]))
     ];
 
     public static readonly JsonElement GroundingSchema =

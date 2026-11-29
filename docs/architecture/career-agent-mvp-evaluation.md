@@ -72,4 +72,12 @@ A support failure with a usable draft ID can be repaired through `repair_resume_
 
 An unsaved draft cannot be exported. The default export target remains unavailable while the current draft has a validation failure. To deliberately export a previous saved version in that conversation, request its version number. To repeat a request for the same listing, reopen the original Assistant conversation or repaste the same listing while it is active. A different listing starts a separate conversation and leaves existing artifacts in their original conversation. The resume editor link and artifact ID retrieve the saved version directly.
 
+## Verify goal completion
+
+Ask the Assistant to create a tailored resume. Expect one saved version and a brief final response. To test a combined request, ask it to create a tailored resume and export it as Word in a fresh conversation. A request to revise only the summary should end with the saved revision. A request to export the latest resume should download the existing version.
+
+Check the trace for unnecessary tool calls after the requested work completes. The agent can offer a download as an optional next step. The export tool requires a verbatim excerpt from the current request, while the model interprets whether those words ask for or confirm a download. The existing Download DOCX button still exports directly on click.
+
+In the operation summary, combined provider calls and reported tokens already include verification. The agent-loop and verification subtotals describe the two parts of that total. Use the combined total once when comparing operation costs.
+
 For this MVP, the agent can read the structured profile and stored imported sections. An original uploaded file is reported as unavailable because the existing import flow does not store it. Imported review text is discovery context. Verified structured facts are the source for saved claims. The same provider performs a separate bounded support check, so live runs should still be reviewed for fabrication and weak citations. Conversation history comes from the current Web session, while saved assessments, resume versions, and turn receipts live in the existing workflow store.
